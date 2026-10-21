@@ -221,8 +221,11 @@ with tab2:
             st.subheader("📈 踏み上げ（ショートスクイズ）狙い")
             st.write("信用倍率1.0倍未満（売り残 ＞ 買い残）で、売り残高が50,000株以上の銘柄。好材料で一気に急騰しやすい状態です。")
             with st.spinner("データ取得中..."):
-                margin_res = supabase.table("margin_balances").select("*").lt("margin_ratio", 1.0).gte("margin_sell_volume", 50000).execute()
-                if margin_res.data:
+                # 最新の基準日を取得してフィルタリング
+                latest_margin_res = supabase.table("margin_balances").select("report_date").order("report_date", desc=True).limit(1).execute()
+                latest_report_date = latest_margin_res.data[0]['report_date'] if latest_margin_res.data else None
+                margin_res = supabase.table("margin_balances").select("*").eq("report_date", latest_report_date).lt("margin_ratio", 1.0).gte("margin_sell_volume", 50000).execute() if latest_report_date else None
+                if margin_res and margin_res.data:
                     df_margin = pd.DataFrame(margin_res.data).sort_values("report_date", ascending=False).drop_duplicates(subset="ticker_symbol", keep="first")
                     tickers = df_margin["ticker_symbol"].tolist()
                     comp_res = supabase.table("companies").select("ticker_symbol, company_name, sector_33").in_("ticker_symbol", tickers).execute()
@@ -249,8 +252,11 @@ with tab2:
             st.subheader("📉 しこり玉解消（アク抜け）狙い")
             st.write("信用買い残の前週比が大幅マイナス（-50,000株以下）の銘柄。高値掴みの損切りが終わり、上値が軽くなった状態です。")
             with st.spinner("データ取得中..."):
-                margin_res = supabase.table("margin_balances").select("*").lte("margin_buy_volume_change", -50000).execute()
-                if margin_res.data:
+                # 最新の基準日を取得してフィルタリング
+                latest_margin_res = supabase.table("margin_balances").select("report_date").order("report_date", desc=True).limit(1).execute()
+                latest_report_date = latest_margin_res.data[0]['report_date'] if latest_margin_res.data else None
+                margin_res = supabase.table("margin_balances").select("*").eq("report_date", latest_report_date).lte("margin_buy_volume_change", -50000).execute() if latest_report_date else None
+                if margin_res and margin_res.data:
                     df_margin = pd.DataFrame(margin_res.data).sort_values("report_date", ascending=False).drop_duplicates(subset="ticker_symbol", keep="first")
                     tickers = df_margin["ticker_symbol"].tolist()
                     comp_res = supabase.table("companies").select("ticker_symbol, company_name, sector_33").in_("ticker_symbol", tickers).execute()

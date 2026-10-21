@@ -76,16 +76,16 @@ def fetch_kabutan_margin_ranking():
                 data_count = 0
                 for row in rows[1:]:
                     cols = row.find_all(['th', 'td'])
-                    if len(cols) < 11:
+                    if len(cols) < 13:
                         continue
                         
                     ticker = cols[0].text.strip()
                     if not ticker.isdigit():
                         continue
                         
-                    # col[9]=株数(売り残 or 買い残), col[10]=信用倍率, col[12]=前週比
+                    # col[9]=出来高, col[10]=信用倍率, col[11]=株数(売り残 or 買い残), col[12]=前週比
                     # 残高（株数）
-                    volume_str = cols[9].text.replace(',', '').strip()
+                    volume_str = cols[11].text.replace(',', '').strip()
                     try:
                         volume = int(volume_str)
                     except ValueError:
@@ -120,11 +120,13 @@ def fetch_kabutan_margin_ranking():
                         buy_change = change_vol
                         sell_vol = int(math.floor(buy_vol / ratio)) if ratio > 0 else 0
                         
-                    # すでに同じtickerが辞書にある場合、0のほうを更新する（モード違いで両方取れる場合）
+                    # すでに同じtickerが辞書にある場合、実測値で上書き更新する（モード違いで売り残・買い残の両方が取れる場合）
                     if ticker in results_dict:
                         if mode in ['7_1', '7_3']:
+                            results_dict[ticker]['margin_sell_volume'] = sell_vol
                             results_dict[ticker]['margin_sell_volume_change'] = sell_change
                         else:
+                            results_dict[ticker]['margin_buy_volume'] = buy_vol
                             results_dict[ticker]['margin_buy_volume_change'] = buy_change
                     else:
                         results_dict[ticker] = {
