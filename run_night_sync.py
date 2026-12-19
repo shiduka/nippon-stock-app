@@ -1,0 +1,107 @@
+import argparse
+import datetime
+import os
+import subprocess
+import sys
+from pathlib import Path
+from dotenv import load_dotenv
+from supabase import Client, create_client
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def get_supabase_client() -> Client:
+    """Supabaseクライアントを初期化する"""
+    load_dotenv()
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_KEY")
+    if not url or not key:
+        raise ValueError(".envにSUPABASE_URLまたはSUPABASE_KEYが設定されていません")
+    return create_client(url, key)
+
+
+def get_expected_latest_price_date(now: datetime.datetime) -> datetime.date:
+    """現在時刻から期待される最新の東証営業日（簡易判定：土日除外）を返す"""
+    d = now.date()
+    # 当日が平日の16時未満なら前日を参照対象にする
+    if d.weekday() < 5 and now.hour < 16:
+        d -= datetime.timedelta(days=1)
+    # 土日の場合は直近の金曜日に戻す
+    while d.weekday() >= 5:
+        d -= datetime.timedelta(days=1)
+    return d
+
+
+def get_expected_latest_margin_date(today: datetime.date) -> datetime.date:
+    """信用残高の最新期待基準日を返す（毎週金曜分が翌週火曜夕方に公開される想定）"""
+    # 今日から4日以上前の最新金曜日を算出
+    target = today - datetime.timedelta(days=4)
+    while target.weekday() != 4:
+        target -= datetime.timedelta(days=1)
+    return target
+
+
+def get_latest_date_from_db(supabase: Client, table_name: str, date_col: str):
+    """指定テーブルの最新日付をdate型で取得する"""
+    res = supabase.table(table_name).select(date_col).order(date_col, desc=True).limit(1).execute()
+    if not res.data or not res.data[0].get(date_col):
+        return None
+    raw = str(res.data[0][date_col])[:10]
+    return datetime.date.fromisoformat(raw)
+
+
+def run_python_script(script_name: str, extra_args=None):
+    """同じPython実行環境で子スクリプトを実行する"""
+    cmd = [sys.executable, str(BASE_DIR / script_name)]
+    if extra_args:
+        cmd.extend(extra_args)
+    print(f"\n> 実行: {' '.join(cmd)}")
+    result = subprocess.run(cmd, cwd=str(BASE_DIR))
+    if result.returncode != 0:
+        raise RuntimeError(f"{script_name} が異常終了しました (code={result.returncode})")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="夜起動時に不足データ更新とGoogleドライブバックアップを一括実行する")
+    parser.add_argument("--force", action="store_true", help="最新であっても株価と信用残高を強制再取得する")
+    parser.add_argument("--skip-backup", action="store_true", help="Googleドライブバックアップをスキップする")
+    args = parser.parse_args()
+
+    sys.stdout.reconfigure(line_buffering=True)
+    now = datetime.datetime.now()
+    print(f"=== 夜間統合同期ランナー開始 ({now.strftime('%Y-%m-%d %H:%M:%S')}) ===")
+
+    supabase = get_supabase_client()
+
+    # 1. 日次株価の鮮度チェックと更新
+    latest_price_date = get_latest_date_from_db(supabase, "daily_stock_prices", "trade_date")
+    expected_price_date = get_expected_latest_price_date(now)
+    print(f"\n[日次株価] DB最新: {latest_price_date} / 期待最新: {expected_price_date}")
+    if args.force or latest_price_date is None or latest_price_date < expected_price_date:
+        print("  -> 日次株価を更新します...")
+        run_python_script("fetch_stock_prices.py", ["--days", "5"])
+    else:
+        print("  -> 最新のためスキップします。")
+
+    # 2. 信用残高の鮮度チェックと更新
+    latest_margin_date = get_latest_date_from_db(supabase, "margin_balances", "report_date")
+    expected_margin_date = get_expected_latest_margin_date(now.date())
+    print(f"\n[信用残高] DB最新: {latest_margin_date} / 期待最新: {expected_margin_date}")
+    if args.force or latest_margin_date is None or latest_margin_date < expected_margin_date:
+        print("  -> 信用残高を更新します...")
+        run_python_script("fetch_margin_balance.py")
+    else:
+        print("  -> 最新のためスキップします。")
+
+    # 3. Googleドライブへのバックアップ＆累積
+    if args.skip_backup:
+        print("\n[バックアップ] --skip-backup 指定のためスキップします。")
+    else:
+        print("\n[バックアップ] Googleドライブへバックアップ＆累積保存します...")
+        run_python_script("backup_to_gdrive.py")
+
+    print("\n* すべての夜間同期処理が正常に完了しました！")
+
+
+if __name__ == "__main__":
+    main()

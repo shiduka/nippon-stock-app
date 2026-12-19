@@ -13,7 +13,7 @@ def main():
     supabase = create_client(url, key)
 
     print("1. 株価履歴データの読み込み中...")
-    parquet_path = "data/historical_prices_10y.parquet"
+    parquet_path = "data/historical_prices_all_10y.parquet"
     if not os.path.exists(parquet_path):
         print(f"Error: {parquet_path} が見つかりません。")
         return
