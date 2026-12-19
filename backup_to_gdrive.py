@@ -17,6 +17,9 @@ TARGET_TABLES = [
     "anomaly_analysis_results",
     "earnings_anomaly_results",
     "favorites",
+    "market_indices",
+    "company_fundamentals",
+    "signal_history",
 ]
 
 # 最新マスタースナップショットとして保存するテーブル一覧
@@ -26,6 +29,7 @@ MASTER_SNAPSHOT_TABLES = [
     "favorites",
     "anomaly_analysis_results",
     "earnings_anomaly_results",
+    "company_fundamentals",
 ]
 
 # 世代バックアップの保持数
@@ -137,11 +141,12 @@ def main():
     master_dir = db_root / "master"
     prices_daily_dir = db_root / "prices_daily"
     margin_dir = db_root / "margin_balances"
+    signals_dir = db_root / "signals_history"
     db_backups_dir = db_root / "db_backups"
     today_str = datetime.date.today().strftime("%Y%m%d")
     gen_dir = db_backups_dir / today_str
 
-    for d in [master_dir, prices_daily_dir, margin_dir, gen_dir]:
+    for d in [master_dir, prices_daily_dir, margin_dir, signals_dir, gen_dir]:
         d.mkdir(parents=True, exist_ok=True)
 
     supabase = get_supabase_client()
@@ -149,7 +154,12 @@ def main():
 
     for table in TARGET_TABLES:
         print(f"\n[{table}] 全件取得中...")
-        rows = fetch_all_rows(supabase, table)
+        try:
+            rows = fetch_all_rows(supabase, table)
+        except Exception as e:
+            print(f"  ! 取得エラー（未作成テーブルの可能性あり、スキップ）: {e}")
+            summary.append((f"{table} (skipped)", 0, 0.0))
+            continue
         print(f"  - 取得件数: {len(rows)} 件")
 
         if not rows:
@@ -169,7 +179,7 @@ def main():
             df.to_parquet(master_path, index=False)
             summary.append((f"master/{table}_latest.parquet", len(df), file_size_mb(master_path)))
 
-        # 3. 永続累積保存（daily_stock_prices は年別分割、margin_balances は全履歴統合）
+        # 3. 永続累積保存
         if table == "daily_stock_prices" and "trade_date" in df.columns:
             df["_year"] = df["trade_date"].astype(str).str.slice(0, 4)
             for year, df_year in df.groupby("_year"):
@@ -191,6 +201,24 @@ def main():
                 sort_cols=["report_date", "ticker_symbol"],
             )
             summary.append(("margin_balances/margin_balances_all.parquet", total_rows, size))
+        elif table == "market_indices" and "trade_date" in df.columns:
+            out_path = prices_daily_dir / "market_indices_all.parquet"
+            total_rows, size = merge_and_save_parquet(
+                df,
+                out_path,
+                key_cols=["symbol", "trade_date"],
+                sort_cols=["trade_date", "symbol"],
+            )
+            summary.append(("prices_daily/market_indices_all.parquet", total_rows, size))
+        elif table == "signal_history" and "signal_date" in df.columns:
+            out_path = signals_dir / "signal_history_all.parquet"
+            total_rows, size = merge_and_save_parquet(
+                df,
+                out_path,
+                key_cols=["signal_date", "ticker_symbol", "strategy_name"],
+                sort_cols=["signal_date", "strategy_name", "ticker_symbol"],
+            )
+            summary.append(("signals_history/signal_history_all.parquet", total_rows, size))
 
     # 4. 古い世代バックアップの整理
     print("\n世代バックアップの整理チェック...")

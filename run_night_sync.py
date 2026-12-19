@@ -61,6 +61,15 @@ def run_python_script(script_name: str, extra_args=None):
         raise RuntimeError(f"{script_name} が異常終了しました (code={result.returncode})")
 
 
+def table_exists(supabase: Client, table_name: str) -> bool:
+    """指定テーブルがSupabaseに存在して参照可能か確認する"""
+    try:
+        supabase.table(table_name).select("*").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="夜起動時に不足データ更新とGoogleドライブバックアップを一括実行する")
     parser.add_argument("--force", action="store_true", help="最新であっても株価と信用残高を強制再取得する")
@@ -83,7 +92,27 @@ def main():
     else:
         print("  -> 最新のためスキップします。")
 
-    # 2. 信用残高の鮮度チェックと更新
+    # 2. 市場指数の鮮度チェックと更新（テーブル未作成ならスキップ）
+    if table_exists(supabase, "market_indices"):
+        latest_idx_date = get_latest_date_from_db(supabase, "market_indices", "trade_date")
+        print(f"\n[市場指数] DB最新: {latest_idx_date} / 期待最新: {expected_price_date}")
+        if args.force or latest_idx_date is None or latest_idx_date < expected_price_date:
+            print("  -> 市場指数を更新します...")
+            period = "1y" if latest_idx_date is None else "1mo"
+            run_python_script("fetch_market_indices.py", ["--period", period])
+        else:
+            print("  -> 最新のためスキップします。")
+    else:
+        print("\n[市場指数] market_indices テーブル未作成のためスキップします。")
+
+    # 3. シグナル記録・勝敗自動検証（テーブル未作成ならスキップ）
+    if table_exists(supabase, "signal_history"):
+        print("\n[シグナル記録・検証] 本日シグナルの記録と過去分の答え合わせを実行します...")
+        run_python_script("record_and_evaluate_signals.py")
+    else:
+        print("\n[シグナル記録・検証] signal_history テーブル未作成のためスキップします。")
+
+    # 4. 信用残高の鮮度チェックと更新
     latest_margin_date = get_latest_date_from_db(supabase, "margin_balances", "report_date")
     expected_margin_date = get_expected_latest_margin_date(now.date())
     print(f"\n[信用残高] DB最新: {latest_margin_date} / 期待最新: {expected_margin_date}")
@@ -93,7 +122,7 @@ def main():
     else:
         print("  -> 最新のためスキップします。")
 
-    # 3. Googleドライブへのバックアップ＆累積
+    # 5. Googleドライブへのバックアップ＆累積
     if args.skip_backup:
         print("\n[バックアップ] --skip-backup 指定のためスキップします。")
     else:

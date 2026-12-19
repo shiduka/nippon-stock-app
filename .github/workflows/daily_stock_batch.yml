@@ -33,3 +33,10 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
           python -u fetch_stock_prices.py
+
+      - name: Run Fetch Market Indices
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          python -u fetch_market_indices.py --period 1mo
