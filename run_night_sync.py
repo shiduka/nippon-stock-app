@@ -122,7 +122,15 @@ def main():
     else:
         print("  -> 最新のためスキップします。")
 
-    # 5. Googleドライブへのバックアップ＆累積
+    # 5. Muse Bridge から投資情報ファイルを取り込み（_投資情報_*.md のみ対象）
+    bridge_dir = Path(os.environ.get("MUSE_BRIDGE_ROOT", r"G:\マイドライブ\_Muse_Bridge")) / "from_Muse"
+    if bridge_dir.exists():
+        print("\n[Muse連携] from_Muse 内の投資情報ファイルをチェックします...")
+        run_python_script("ingest_muse_bridge.py")
+    else:
+        print("\n[Muse連携] _Muse_Bridge/from_Muse が見つからないためスキップします。")
+
+    # 6. Googleドライブへのバックアップ＆累積
     if args.skip_backup:
         print("\n[バックアップ] --skip-backup 指定のためスキップします。")
     else:
