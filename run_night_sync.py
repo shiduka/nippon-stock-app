@@ -130,7 +130,15 @@ def main():
     else:
         print("\n[Muse連携] _Muse_Bridge/from_Muse が見つからないためスキップします。")
 
-    # 6. Googleドライブへのバックアップ＆累積
+    # 6. 登録YouTubeチャンネルの新着動画URLをinboxへ自動追加
+    watch_cfg = Path(os.environ.get("INVEST_GDRIVE_ROOT", r"G:\マイドライブ\_投資")) / r"02_外部ナレッジ\watch_channels.json"
+    if watch_cfg.exists():
+        print("\n[YouTube新着監視] 登録チャンネルのRSSを確認してinboxへ追加します...")
+        run_python_script("check_youtube_channels.py")
+    else:
+        print("\n[YouTube新着監視] watch_channels.json が見つからないためスキップします。")
+
+    # 7. Googleドライブへのバックアップ＆累積
     if args.skip_backup:
         print("\n[バックアップ] --skip-backup 指定のためスキップします。")
     else:

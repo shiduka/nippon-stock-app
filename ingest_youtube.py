@@ -469,7 +469,7 @@ def process_url(url: str, model: str, paths: dict, holdings: list, processed_ids
     return {"status": "ok", "label": label, "video_id": video_id, "output_file": record["output_file"]}
 
 
-def process_inbox(model: str, paths: dict, holdings: list, processed_ids: set, dry_run: bool = False, force: bool = False):
+def process_inbox(model: str, paths: dict, holdings: list, processed_ids: set, dry_run: bool = False, force: bool = False, limit: int = None):
     """inboxテキスト内の未処理URLを順次処理し、行頭にステータスラベルを追記する"""
     inbox_path = paths["inbox"]
     if not inbox_path.exists():
@@ -486,6 +486,9 @@ def process_inbox(model: str, paths: dict, holdings: list, processed_ids: set, d
             new_lines.append(line)
             continue
         if any(stripped.startswith(marker) for marker in PROCESSED_MARKERS):
+            new_lines.append(line)
+            continue
+        if limit is not None and processed_count >= limit:
             new_lines.append(line)
             continue
 
@@ -522,6 +525,7 @@ def main():
     parser = argparse.ArgumentParser(description="ローカルAI(Ollama)を使ってYouTube動画を自動要約・判定・隔離保存する")
     parser.add_argument("--url", action="append", help="処理するYouTube URL（複数指定可）")
     parser.add_argument("--inbox", action="store_true", help="inboxテキスト内の未処理URLを一括処理する")
+    parser.add_argument("--limit", type=int, default=None, help="inbox処理時の1回あたりの最大件数")
     parser.add_argument("--model", type=str, default="qwen2.5:7b", help="Ollamaモデル名 (デフォルト: qwen2.5:7b)")
     parser.add_argument("--dry-run", action="store_true", help="保存せず解析結果JSONのみ標準出力に表示する")
     parser.add_argument("--force", action="store_true", help="既処理video_idでも強制的に再処理する")
@@ -540,7 +544,7 @@ def main():
             process_url(u, args.model, paths, holdings, processed_ids, dry_run=args.dry_run, force=args.force)
 
     if args.inbox:
-        process_inbox(args.model, paths, holdings, processed_ids, dry_run=args.dry_run, force=args.force)
+        process_inbox(args.model, paths, holdings, processed_ids, dry_run=args.dry_run, force=args.force, limit=args.limit)
 
 
 if __name__ == "__main__":
