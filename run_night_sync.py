@@ -70,10 +70,22 @@ def table_exists(supabase: Client, table_name: str) -> bool:
         return False
 
 
+def is_ollama_running() -> bool:
+    """ローカルOllamaサーバーが起動しているか確認する"""
+    try:
+        import urllib.request
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=3) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="夜起動時に不足データ更新とGoogleドライブバックアップを一括実行する")
     parser.add_argument("--force", action="store_true", help="最新であっても株価と信用残高を強制再取得する")
     parser.add_argument("--skip-backup", action="store_true", help="Googleドライブバックアップをスキップする")
+    parser.add_argument("--skip-youtube", action="store_true", help="YouTubeのローカルAI要約をスキップする")
+    parser.add_argument("--youtube-limit", type=int, default=3, help="1回の同期でローカルAI要約する最大件数 (デフォルト: 3)")
     args = parser.parse_args()
 
     sys.stdout.reconfigure(line_buffering=True)
@@ -138,7 +150,19 @@ def main():
     else:
         print("\n[YouTube新着監視] watch_channels.json が見つからないためスキップします。")
 
-    # 7. Googleドライブへのバックアップ＆累積
+    # 7. ローカルAI(Ollama)によるYouTube未処理URLの自動要約（1回最大N件）
+    if args.skip_youtube:
+        print("\n[YouTube自動要約] --skip-youtube 指定のためスキップします。")
+    elif is_ollama_running():
+        print(f"\n[YouTube自動要約] Ollamaでinboxの未処理URLを最大 {args.youtube_limit} 件要約します...")
+        try:
+            run_python_script("ingest_youtube.py", ["--inbox", "--limit", str(args.youtube_limit)])
+        except Exception as e:
+            print(f"  ! YouTube自動要約でエラーが発生しましたが、同期を続行します: {e}")
+    else:
+        print("\n[YouTube自動要約] Ollamaサーバーが未起動のためスキップします。")
+
+    # 8. Googleドライブへのバックアップ＆累積
     if args.skip_backup:
         print("\n[バックアップ] --skip-backup 指定のためスキップします。")
     else:
