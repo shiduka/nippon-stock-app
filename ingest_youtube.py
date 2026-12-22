@@ -216,6 +216,17 @@ def build_llm_prompt(meta: dict, transcript: str, red_flags: list, holdings: lis
     return f"""あなたは日本株投資の情報アナリスト兼ファクトチェッカーです。
 以下のYouTube動画情報と字幕を分析し、必ず指定したJSON形式のみで回答してください（説明文やMarkdown装飾は禁止）。
 
+【重要な分析ルール（厳守）】
+1. **字幕本文を最優先する**: タイトルと【字幕テキスト】の内容を根拠に要約すること。【概要欄】にある別動画のリンク・SNS宣伝・関連トピックは要約対象に含めないこと。
+2. **安全判定（safety_level）の厳格な基準**:
+   - `level3_clean`（健全）: 一般的な投資解説・決算分析・トレード手法・**視聴者に対する注意喚起／詐欺広告への警鐘／リスク警告**はすべて健全（`level3_clean`）とする。
+   - `level2_caution`（要警戒）: 動画**自身**が外部グループ・LINE・DM等へ誘導している、または非現実的な儲け煽り（「必ず儲かる」等）や明らかな事実誤認を含む場合のみ指定する。
+   - `level1_scam`（隔離）: 詐欺・悪質な外部誘導・無登録商材への勧誘が主目的の場合のみ指定する。
+3. **該当なしの場合は空配列**: 言及がない項目でダミー行を作らないこと。
+   - 具体的な企業名が出ていない場合、`mentioned_stocks` は `[]` にする。
+   - 具体的な投資条件・ルールが出ていない場合、`screening_rules` は `[]` にする。
+4. **要点とリスクの重複禁止**: `core_takeaways`（学び・結論）と `risk_warnings`（注意点・弱点）に同じ文を繰り返さないこと。
+
 【動画メタデータ】
 - タイトル: {meta['title']}
 - チャンネル: {meta['channel']}
@@ -229,27 +240,27 @@ def build_llm_prompt(meta: dict, transcript: str, red_flags: list, holdings: lis
 【ユーザーの現在保有銘柄】
 {holdings_text}
 
-【概要欄（抜粋）】
+【概要欄（参考・宣伝リンクは無視）】
 {desc_trimmed}
 
-【字幕テキスト】
+【字幕テキスト（最優先）】
 {transcript_block}
 
 【出力JSONスキーマ（全キー必須・値は日本語で記述）】
 {{
-  "is_investment_related": true または false（純粋なエンタメ等で投資・経済・ビジネス・社会トレンドに全く関係ない場合のみfalse）,
-  "safety_level": "level1_scam" または "level2_caution" または "level3_clean"（詐欺/悪質な外部誘導が主目的ならlevel1_scam、一部に外部誘導/誇大表現/数字の誤り等の懸念があればlevel2_caution、健全ならlevel3_clean）,
-  "safety_reason": "安全判定の根拠を1〜2文で",
+  "is_investment_related": true または false（純粋なエンタメ・育児・料理等で投資・経済・ビジネス・社会トレンドに全く関係ない場合のみfalse）,
+  "safety_level": "level1_scam" または "level2_caution" または "level3_clean",
+  "safety_reason": "安全判定の根拠を1〜2文で（注意喚起・リスク説明のみなら健全と記載）",
   "theme_short": "ファイル名に使える短いテーマ名（20文字以内、記号なし）",
   "investment_rating": "例: 買い検討 / 様子見 / 短期向き / スクリーニング推奨 / 要警戒・詐欺疑い / 情報収集のみ",
   "market_overview": "動画で語られている相場環境やマクロ概況（なければ「言及なし」）",
   "mentioned_stocks": [
-    {{"ticker": "証券コード（不明なら空文字）", "name": "社名", "stance": "強気/弱気/中立/注意", "reason": "言及理由"}}
+    {{"ticker": "証券コード（不明なら空文字）", "name": "具体的な社名（空文字禁止）", "stance": "強気/弱気/中立/注意", "reason": "言及理由"}}
   ],
   "screening_rules": [
-    {{"strategy_category": "長期優待高配当/ファンダ成長/短期需給/地雷回避/その他", "condition": "具体的な数値条件やルール", "rationale": "根拠"}}
+    {{"strategy_category": "長期優待高配当/ファンダ成長/短期需給/地雷回避/その他", "condition": "具体的な数値条件やルール（「言及なし」禁止）", "rationale": "根拠"}}
   ],
-  "risk_warnings": ["注意点・リスク・初心者の落とし穴のリスト"],
+  "risk_warnings": ["注意点・リスク・初心者の落とし穴のリスト（core_takeawaysと重複させない）"],
   "core_takeaways": ["核心メッセージ・要点のリスト（3〜5点）"],
   "holdings_impact": "ユーザー保有銘柄への影響や示唆（なければ「特段の言及なし」）",
   "glossary": [
@@ -291,6 +302,59 @@ def apply_safety_guard(analysis: dict, red_flags: list) -> dict:
         analysis["safety_level"] = "level2_caution"
         prev_reason = analysis.get("safety_reason", "")
         analysis["safety_reason"] = f"【Python安全ガード】危険キーワード検出({kws})のため要警戒に引き上げ。{prev_reason}"
+    return analysis
+
+
+def sanitize_analysis(analysis: dict) -> dict:
+    """LLM出力から空欄のダミー銘柄行・「言及なし」ルール行・重複項目を除去する"""
+    empty_words = {"", "言及なし", "なし", "該当なし", "不明", "特になし", "特段の言及なし", "none", "null"}
+
+    # 社名が空・無効な銘柄行を除外
+    raw_stocks = analysis.get("mentioned_stocks") or []
+    clean_stocks = []
+    for s in raw_stocks:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name") or "").strip()
+        if name.lower() in empty_words:
+            continue
+        clean_stocks.append(s)
+    analysis["mentioned_stocks"] = clean_stocks
+
+    # 条件が空・「言及なし」のルール行を除外
+    raw_rules = analysis.get("screening_rules") or []
+    clean_rules = []
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            continue
+        cond = str(r.get("condition") or "").strip()
+        if cond.lower() in empty_words:
+            continue
+        clean_rules.append(r)
+    analysis["screening_rules"] = clean_rules
+
+    # core_takeaways と risk_warnings の完全一致重複を除去
+    takeaways = [str(x).strip() for x in (analysis.get("core_takeaways") or []) if str(x).strip()]
+    takeaway_set = set(takeaways)
+    risks = [
+        str(x).strip()
+        for x in (analysis.get("risk_warnings") or [])
+        if str(x).strip() and str(x).strip() not in takeaway_set
+    ]
+    analysis["core_takeaways"] = takeaways
+    analysis["risk_warnings"] = risks
+
+    # 用語が空のglossary行を除外
+    raw_glossary = analysis.get("glossary") or []
+    analysis["glossary"] = [
+        g for g in raw_glossary
+        if isinstance(g, dict) and str(g.get("term") or "").strip().lower() not in empty_words
+    ]
+
+    # 健全(level3_clean)なのにinvestment_ratingが「詐欺/要警戒」になっている矛盾を補正
+    rating = str(analysis.get("investment_rating") or "")
+    if analysis.get("safety_level") == "level3_clean" and ("詐欺" in rating or "要警戒" in rating):
+        analysis["investment_rating"] = "情報収集のみ"
     return analysis
 
 
@@ -407,6 +471,7 @@ def process_url(url: str, model: str, paths: dict, holdings: list, processed_ids
     prompt = build_llm_prompt(meta, transcript, red_flags, holdings)
     print(f"  - ローカルAI ({model}) で構造化解析中...")
     analysis = analyze_with_ollama(prompt, model=model)
+    analysis = sanitize_analysis(analysis)
     analysis = apply_safety_guard(analysis, red_flags)
 
     is_related = bool(analysis.get("is_investment_related", True))
