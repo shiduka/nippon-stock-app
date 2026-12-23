@@ -32,4 +32,4 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         # バッファリングを無効化してリアルタイムにログを表示
-        run: python -u backup_and_purge.py
+        run: python -u batches/backup_and_purge.py

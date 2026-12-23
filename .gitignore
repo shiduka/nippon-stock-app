@@ -3,3 +3,7 @@ __pycache__/
 .vscode/
 *.parquet
 *.csv
+*.bat
+*.xls
+debug_*.html
+不要/

@@ -66,14 +66,14 @@ def render_admin_tab(supabase: Client):
     st.markdown("#### 💻 ローカルPC運用チートシート（クラウドAI消費ゼロ）")
     st.code(
         """# 夜にPCを起動したときのワンコマンド同期（不足分更新＋シグナル検証＋Googleドライブ累積）
-python run_night_sync.py
+python tools/run_night_sync.py
 
 # 全銘柄の財務指標を取得（中断しても次回続きから再開）
-python fetch_fundamentals.py --only-missing
+python batches/fetch_fundamentals.py --only-missing
 
 # YouTube動画からローカルAI（Ollama qwen2.5:7b）で要約・判定・隔離保存
-python ingest_youtube.py --url "https://www.youtube.com/watch?v=XXXX"
-python ingest_youtube.py --inbox""",
+python tools/ingest_youtube.py --url "https://www.youtube.com/watch?v=XXXX"
+python tools/ingest_youtube.py --inbox""",
         language="powershell",
     )
     if st.button("🔄 画面キャッシュをクリアして再読み込み"):

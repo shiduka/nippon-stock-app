@@ -7,12 +7,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 from supabase import Client, create_client
 
-BASE_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = Path(__file__).resolve().parent
+ROOT_DIR = TOOLS_DIR.parent
+BATCHES_DIR = ROOT_DIR / "batches"
 
 
 def get_supabase_client() -> Client:
     """Supabaseクライアントを初期化する"""
-    load_dotenv()
+    load_dotenv(ROOT_DIR / ".env")
     url = os.environ.get("SUPABASE_URL")
     key = os.environ.get("SUPABASE_KEY")
     if not url or not key:
@@ -50,15 +52,16 @@ def get_latest_date_from_db(supabase: Client, table_name: str, date_col: str):
     return datetime.date.fromisoformat(raw)
 
 
-def run_python_script(script_name: str, extra_args=None):
-    """同じPython実行環境で子スクリプトを実行する"""
-    cmd = [sys.executable, str(BASE_DIR / script_name)]
+def run_python_script(script_rel_path: str, extra_args=None):
+    """同じPython実行環境で子スクリプトをプロジェクトルート基準で実行する"""
+    script_path = ROOT_DIR / script_rel_path
+    cmd = [sys.executable, str(script_path)]
     if extra_args:
         cmd.extend(extra_args)
     print(f"\n> 実行: {' '.join(cmd)}")
-    result = subprocess.run(cmd, cwd=str(BASE_DIR))
+    result = subprocess.run(cmd, cwd=str(ROOT_DIR))
     if result.returncode != 0:
-        raise RuntimeError(f"{script_name} が異常終了しました (code={result.returncode})")
+        raise RuntimeError(f"{script_rel_path} が異常終了しました (code={result.returncode})")
 
 
 def table_exists(supabase: Client, table_name: str) -> bool:
@@ -100,7 +103,7 @@ def main():
     print(f"\n[日次株価] DB最新: {latest_price_date} / 期待最新: {expected_price_date}")
     if args.force or latest_price_date is None or latest_price_date < expected_price_date:
         print("  -> 日次株価を更新します...")
-        run_python_script("fetch_stock_prices.py", ["--days", "5"])
+        run_python_script("batches/fetch_stock_prices.py", ["--days", "5"])
     else:
         print("  -> 最新のためスキップします。")
 
@@ -111,7 +114,7 @@ def main():
         if args.force or latest_idx_date is None or latest_idx_date < expected_price_date:
             print("  -> 市場指数を更新します...")
             period = "1y" if latest_idx_date is None else "1mo"
-            run_python_script("fetch_market_indices.py", ["--period", period])
+            run_python_script("batches/fetch_market_indices.py", ["--period", period])
         else:
             print("  -> 最新のためスキップします。")
     else:
@@ -120,7 +123,7 @@ def main():
     # 3. シグナル記録・勝敗自動検証（テーブル未作成ならスキップ）
     if table_exists(supabase, "signal_history"):
         print("\n[シグナル記録・検証] 本日シグナルの記録と過去分の答え合わせを実行します...")
-        run_python_script("record_and_evaluate_signals.py")
+        run_python_script("batches/record_and_evaluate_signals.py")
     else:
         print("\n[シグナル記録・検証] signal_history テーブル未作成のためスキップします。")
 
@@ -130,7 +133,7 @@ def main():
     print(f"\n[信用残高] DB最新: {latest_margin_date} / 期待最新: {expected_margin_date}")
     if args.force or latest_margin_date is None or latest_margin_date < expected_margin_date:
         print("  -> 信用残高を更新します...")
-        run_python_script("fetch_margin_balance.py")
+        run_python_script("batches/fetch_margin_balance.py")
     else:
         print("  -> 最新のためスキップします。")
 
@@ -138,7 +141,7 @@ def main():
     bridge_dir = Path(os.environ.get("MUSE_BRIDGE_ROOT", r"G:\マイドライブ\_Muse_Bridge")) / "from_Muse"
     if bridge_dir.exists():
         print("\n[Muse連携] from_Muse 内の投資情報ファイルをチェックします...")
-        run_python_script("ingest_muse_bridge.py")
+        run_python_script("tools/ingest_muse_bridge.py")
     else:
         print("\n[Muse連携] _Muse_Bridge/from_Muse が見つからないためスキップします。")
 
@@ -146,7 +149,7 @@ def main():
     watch_cfg = Path(os.environ.get("INVEST_GDRIVE_ROOT", r"G:\マイドライブ\_投資")) / r"02_外部ナレッジ\watch_channels.json"
     if watch_cfg.exists():
         print("\n[YouTube新着監視] 登録チャンネルのRSSを確認してinboxへ追加します...")
-        run_python_script("check_youtube_channels.py")
+        run_python_script("tools/check_youtube_channels.py")
     else:
         print("\n[YouTube新着監視] watch_channels.json が見つからないためスキップします。")
 
@@ -156,7 +159,7 @@ def main():
     elif is_ollama_running():
         print(f"\n[YouTube自動要約] Ollamaでinboxの未処理URLを最大 {args.youtube_limit} 件要約します...")
         try:
-            run_python_script("ingest_youtube.py", ["--inbox", "--limit", str(args.youtube_limit)])
+            run_python_script("tools/ingest_youtube.py", ["--inbox", "--limit", str(args.youtube_limit)])
         except Exception as e:
             print(f"  ! YouTube自動要約でエラーが発生しましたが、同期を続行します: {e}")
     else:
@@ -167,7 +170,7 @@ def main():
     if radiko_dir.exists() and is_ollama_running():
         print("\n[radiko/音声取込] inbox/radiko の未処理ファイルをチェックします...")
         try:
-            run_python_script("ingest_audio.py")
+            run_python_script("tools/ingest_audio.py")
         except Exception as e:
             print(f"  ! radiko/音声取込でエラーが発生しましたが、同期を続行します: {e}")
 
@@ -176,7 +179,7 @@ def main():
         print("\n[バックアップ] --skip-backup 指定のためスキップします。")
     else:
         print("\n[バックアップ] Googleドライブへバックアップ＆累積保存します...")
-        run_python_script("backup_to_gdrive.py")
+        run_python_script("batches/backup_to_gdrive.py")
 
     print("\n* すべての夜間同期処理が正常に完了しました！")
 
