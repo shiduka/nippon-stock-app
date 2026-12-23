@@ -240,7 +240,7 @@ def move_to_done(src: Path, done_dir: Path) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description="radiko音声または文字起こしテキストを自動文字起こし・ローカルAI要約する")
-    parser.add_argument("--whisper-model", type=str, default="small", help="faster-whisperモデル名 (デフォルト: small)")
+    parser.add_argument("--whisper-model", type=str, default="large-v3-turbo", help="faster-whisperモデル名 (デフォルト: large-v3-turbo / 既存キャッシュ共有)")
     parser.add_argument("--model", type=str, default="qwen2.5:7b", help="Ollamaモデル名 (デフォルト: qwen2.5:7b)")
     parser.add_argument("--limit", type=int, default=None, help="1回の処理上限ファイル数")
     parser.add_argument("--dry-run", action="store_true", help="保存・移動せず解析結果JSONのみ表示する")
