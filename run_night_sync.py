@@ -162,7 +162,16 @@ def main():
     else:
         print("\n[YouTube自動要約] Ollamaサーバーが未起動のためスキップします。")
 
-    # 8. Googleドライブへのバックアップ＆累積
+    # 8. radiko/音声ファイルの文字起こし＆自動要約（inbox/radiko にファイルがある場合のみ）
+    radiko_dir = Path(os.environ.get("INVEST_GDRIVE_ROOT", r"G:\マイドライブ\_投資")) / r"02_外部ナレッジ\inbox\radiko"
+    if radiko_dir.exists() and is_ollama_running():
+        print("\n[radiko/音声取込] inbox/radiko の未処理ファイルをチェックします...")
+        try:
+            run_python_script("ingest_audio.py")
+        except Exception as e:
+            print(f"  ! radiko/音声取込でエラーが発生しましたが、同期を続行します: {e}")
+
+    # 9. Googleドライブへのバックアップ＆累積
     if args.skip_backup:
         print("\n[バックアップ] --skip-backup 指定のためスキップします。")
     else:
