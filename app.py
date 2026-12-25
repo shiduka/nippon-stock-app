@@ -4,6 +4,7 @@ from ui.tab_admin import render_admin_tab
 from ui.tab_anomaly import render_anomaly_tab
 from ui.tab_briefing import render_briefing_tab
 from ui.tab_detail import render_detail_tab
+from ui.tab_score_hub import render_score_hub_tab
 from ui.tab_screener import render_screener_tab
 
 # ページ設定（プロ仕様のワイドレイアウト）
@@ -29,9 +30,9 @@ st.markdown(
         padding: 10px 14px;
     }
     div[data-testid="stTabs"] button[role="tab"] {
-        font-size: 0.98rem;
+        font-size: 0.96rem;
         font-weight: 600;
-        padding: 0.5rem 1rem;
+        padding: 0.5rem 0.9rem;
     }
     </style>
     """,
@@ -43,12 +44,13 @@ supabase = init_supabase()
 
 st.title("📈 日本株投資・発掘プラットフォーム")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
     [
-        "🌅 デイリー・ブリーフィング",
-        "🔍 個別銘柄プロ分析",
-        "🎯 戦略スクリーナー",
-        "🔮 アノマリー・成績検証",
+        "🌅 ブリーフィング",
+        "🏆 スコアで選ぶ",
+        "🔍 個別プロ分析",
+        "🛠️ 詳細スクリーナー",
+        "🔮 アノマリー・検証",
         "⚙️ システム管理",
     ]
 )
@@ -57,13 +59,16 @@ with tab1:
     render_briefing_tab(supabase)
 
 with tab2:
-    render_detail_tab(supabase)
+    render_score_hub_tab(supabase)
 
 with tab3:
-    render_screener_tab(supabase)
+    render_detail_tab(supabase)
 
 with tab4:
-    render_anomaly_tab(supabase)
+    render_screener_tab(supabase)
 
 with tab5:
+    render_anomaly_tab(supabase)
+
+with tab6:
     render_admin_tab(supabase)

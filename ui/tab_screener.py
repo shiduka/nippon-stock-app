@@ -11,7 +11,6 @@ from ui.db import (
     get_today_signals,
 )
 from ui.scoring import format_market_cap
-from ui.scoring_models import score_long, score_mid, score_short
 from ui.tab_detail import render_stock_quick_preview
 
 
@@ -105,11 +104,10 @@ def render_screener_tab(supabase: Client):
     """戦略スクリーナータブを描画する"""
     menu_col, content_col = st.columns([1.05, 3.95])
     with menu_col:
-        st.markdown("**🎯 戦略メニュー**")
+        st.markdown("**🛠️ 詳細スクリーナー**")
         analysis_mode = st.radio(
             "条件を選択",
             [
-                "🏆 3時間軸スコアランキング",
                 "🔥 コンフルエンス (複数重複)",
                 "💎 4K企業 (高成長×高収益)",
                 "🛡️ 割安高配当 (バリュー)",
@@ -131,192 +129,7 @@ def render_screener_tab(supabase: Client):
         exclude_earnings = st.checkbox("📅 決算7日以内を除外", value=False, help="決算跨ぎの急変動リスクを避けます")
 
     with content_col:
-        if analysis_mode == "🏆 3時間軸スコアランキング":
-            st.subheader("🏆 3時間軸 100点満点スコアランキング")
-            st.write("設計書に基づき、**短期・中期・長期を独立した100点満点**で採点します（足切りNG銘柄は0点除外）。")
-            hc1, hc2 = st.columns([2, 1])
-            horizon = hc1.selectbox("評価する時間軸", ["中期（数ヶ月〜1年）", "長期（1年以上）", "短期（数日〜数週間）"])
-            top_n = hc2.selectbox("表示件数", [30, 50, 100], index=1)
-
-            if st.button("スコアランキングを算出", type="primary"):
-                with st.spinner(f"{horizon}のスコアを算出中..."):
-                    comps = fetch_all_rows(supabase, "companies", "ticker_symbol, company_name, sector_33, status, next_earnings_date, dividend_yield")
-                    comp_map = {c["ticker_symbol"]: c for c in comps if c.get("status") == "ACTIVE"}
-                    funds = fetch_all_rows(supabase, "company_fundamentals", "*")
-                    fund_map = {f["ticker_symbol"]: f for f in funds}
-                    m_date = get_latest_margin_date(supabase)
-                    margin_map = {}
-                    if m_date:
-                        m_rows = fetch_all_rows(supabase, "margin_balances", "*", eq_filters={"report_date": m_date})
-                        margin_map = {m["ticker_symbol"]: m for m in m_rows}
-
-                    dates = get_latest_trade_dates(supabase, n=1)
-                    latest_price_map = {}
-                    if dates:
-                        p_rows = fetch_all_rows(
-                            supabase,
-                            "daily_stock_prices",
-                            "ticker_symbol, trade_date, open_price, close_price, volume",
-                            eq_filters={"trade_date": dates[0]},
-                        )
-                        latest_price_map = {p["ticker_symbol"]: p for p in p_rows}
-
-                    ben_map = {}
-                    if "長期" in horizon or "短期" in horizon:
-                        bens = fetch_all_rows(supabase, "shareholder_benefits", "ticker_symbol, record_month, min_shares", eq_filters={"is_active": True})
-                        for b in bens:
-                            ben_map.setdefault(b["ticker_symbol"], []).append(b)
-
-                    # 上場廃止ウォッチ・信用規制の一括取得
-                    dl_map = {}
-                    try:
-                        for d in fetch_all_rows(supabase, "delisting_watches", "ticker_symbol, watch_type", eq_filters={"status": "ACTIVE"}):
-                            dl_map.setdefault(d["ticker_symbol"], []).append(d)
-                    except Exception:
-                        pass
-                    reg_map = {}
-                    try:
-                        for r in fetch_all_rows(supabase, "margin_regulations", "ticker_symbol, regulation_type, margin_rate", eq_filters={"status": "ACTIVE"}):
-                            reg_map.setdefault(r["ticker_symbol"], []).append(r)
-                    except Exception:
-                        pass
-
-                    # 短期は出来高急増/信用好取組/シグナル該当の有力候補（最大300銘柄）に絞って移動平均まで高速計算
-                    results = []
-                    ng_count = 0
-                    if "短期" in horizon:
-                        index_info = {}
-                        for row in get_latest_market_indices(supabase):
-                            if row.get("symbol") == "^VIX":
-                                index_info["vix"] = row.get("close_price")
-                        n_res = supabase.table("market_indices").select("trade_date, close_price").eq("symbol", "^N225").order("trade_date", desc=True).limit(6).execute()
-                        if n_res.data and len(n_res.data) >= 6:
-                            c_now, c_prev = float(n_res.data[0]["close_price"]), float(n_res.data[5]["close_price"])
-                            if c_prev > 0:
-                                index_info["n225_ret_5d"] = (c_now / c_prev - 1.0) * 100.0
-
-                        # 出来高・売買代金の上位＋シグナル点灯銘柄を候補にする
-                        sig_date, sig_rows = get_today_signals(supabase)
-                        cand_set = {r["ticker_symbol"] for r in sig_rows if r["ticker_symbol"] in comp_map}
-                        vol_sorted = sorted(
-                            latest_price_map.values(),
-                            key=lambda p: (p.get("close_price") or 0) * (p.get("volume") or 0),
-                            reverse=True,
-                        )
-                        for p in vol_sorted[:150]:
-                            if p["ticker_symbol"] in comp_map:
-                                cand_set.add(p["ticker_symbol"])
-                        cand_tickers = sorted(cand_set)[:300]
-
-                        # 候補銘柄の直近90日分株価をチャンク取得
-                        cutoff = (datetime.date.today() - datetime.timedelta(days=130)).isoformat()
-                        hist_by_t = {}
-                        for i in range(0, len(cand_tickers), 50):
-                            chunk_t = cand_tickers[i : i + 50]
-                            p_start = 0
-                            while True:
-                                pr = (
-                                    supabase.table("daily_stock_prices")
-                                    .select("ticker_symbol, trade_date, open_price, close_price, volume")
-                                    .in_("ticker_symbol", chunk_t)
-                                    .gte("trade_date", cutoff)
-                                    .range(p_start, p_start + 999)
-                                    .execute()
-                                )
-                                if not pr.data:
-                                    break
-                                for row in pr.data:
-                                    hist_by_t.setdefault(row["ticker_symbol"], []).append(row)
-                                if len(pr.data) < 1000:
-                                    break
-                                p_start += 1000
-
-                        e_anom_map = {r["ticker_symbol"]: r for r in fetch_all_rows(supabase, "earnings_anomaly_results", "*")}
-                        b_anom_map = {r["ticker_symbol"]: r for r in fetch_all_rows(supabase, "anomaly_analysis_results", "*")}
-
-                        for t in cand_tickers:
-                            df_p = pd.DataFrame(hist_by_t.get(t, []))
-                            res = score_short(
-                                comp_map[t],
-                                df_p,
-                                margin_map.get(t),
-                                index_info,
-                                e_anom_map.get(t),
-                                b_anom_map.get(t),
-                                ben_map.get(t, []),
-                                delisting_watches=dl_map.get(t),
-                                margin_regs=reg_map.get(t),
-                            )
-                            if res["disqualified"]:
-                                ng_count += 1
-                                continue
-                            if res["score"] is not None:
-                                results.append({
-                                    "ticker_symbol": t,
-                                    "company_name": comp_map[t]["company_name"],
-                                    "sector_33": comp_map[t].get("sector_33", "-"),
-                                    "score": res["score"],
-                                    "rank": res["rank"],
-                                    "close_price": (latest_price_map.get(t) or {}).get("close_price"),
-                                    "detail": " / ".join(f"{k}:{v}" for k, v in res["breakdown"].items()),
-                                })
-                    else:
-                        is_mid = "中期" in horizon
-                        for t, comp in comp_map.items():
-                            p = latest_price_map.get(t)
-                            df_p = pd.DataFrame([p]) if p else pd.DataFrame()
-                            if is_mid:
-                                res = score_mid(comp, df_p, fund_map.get(t), margin_map.get(t), delisting_watches=dl_map.get(t))
-                            else:
-                                res = score_long(comp, df_p, fund_map.get(t), ben_map.get(t, []), delisting_watches=dl_map.get(t))
-                            if res["disqualified"]:
-                                ng_count += 1
-                                continue
-                            if res["score"] is not None:
-                                results.append({
-                                    "ticker_symbol": t,
-                                    "company_name": comp["company_name"],
-                                    "sector_33": comp.get("sector_33", "-"),
-                                    "score": res["score"],
-                                    "rank": res["rank"],
-                                    "close_price": p.get("close_price") if p else None,
-                                    "detail": " / ".join(f"{k}:{v}" for k, v in res["breakdown"].items()),
-                                })
-
-                    if not results:
-                        st.info("該当する算出可能銘柄がありませんでした。")
-                        return
-                    df_r = pd.DataFrame(results)
-                    df_r = _apply_earnings_exclusion(supabase, df_r, exclude_earnings, exclude_delisting, exclude_extra_margin)
-                    df_r = df_r.sort_values("score", ascending=False).head(top_n)
-                    df_disp = pd.DataFrame({
-                        "コード": df_r["ticker_symbol"],
-                        "銘柄名": df_r["company_name"],
-                        "業種": df_r["sector_33"],
-                        "スコア": df_r["score"],
-                        "ランク": df_r["rank"],
-                        "終値(円)": df_r["close_price"].apply(lambda x: f"{x:,.1f}" if pd.notna(x) else "-"),
-                        "内訳": df_r["detail"],
-                    })
-                    msg = f"{horizon} TOP{len(df_disp)}（算出 {len(results):,}銘柄 / 足切り除外 {ng_count:,}銘柄）"
-                    caption_txt = (
-                        "※短期ランキングは売買代金上位150銘柄＋本日シグナル点灯銘柄（最大300銘柄）を対象に高速採点しています。個別銘柄の精密スコアは行をクリックして確認できます。"
-                        if "短期" in horizon
-                        else "※中期・長期ランキングは全アクティブ銘柄の財務・優待・信用・最新株価から一括採点しています（移動平均等のチャート加点は行をクリックして確認できます）。"
-                    )
-                    st.session_state["cached_score_rank"] = {
-                        "horizon": horizon,
-                        "df": df_disp,
-                        "msg": msg,
-                        "caption": caption_txt,
-                    }
-
-            cached_rank = st.session_state.get("cached_score_rank")
-            if cached_rank and cached_rank.get("horizon") == horizon:
-                _show_result_table(supabase, cached_rank["df"], "score_ranking.csv", cached_rank["msg"], "score_ranking")
-                st.caption(cached_rank["caption"])
-
-        elif analysis_mode == "🔥 コンフルエンス (複数重複)":
+        if analysis_mode == "🔥 コンフルエンス (複数重複)":
             st.subheader("🔥 コンフルエンス（複数シグナル重複）")
             st.write("最新営業日に2つ以上の戦略で同時にヒットした銘柄を抽出します。複数の優位性が重なる局面を捉えます。")
             sig_date, sig_rows = get_today_signals(supabase)

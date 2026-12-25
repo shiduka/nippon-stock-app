@@ -44,6 +44,22 @@ def _get_rank(score, disqualified: bool) -> str:
     return "C"
 
 
+def get_action_label(result: dict) -> str:
+    """スコア結果辞書から定量アクション目安ラベルを返す（投資助言の断定ではない）"""
+    if not result:
+        return "- データ不足"
+    if result.get("disqualified"):
+        return "🔴 警戒・撤退検討"
+    score = result.get("score")
+    if score is None:
+        return "- データ不足"
+    if score >= 65:
+        return "🟢 買い検討"
+    if score >= 50:
+        return "🟡 様子見・押し目待ち"
+    return "⚪ 見送り"
+
+
 def _to_float(val):
     """NaN・Noneを安全にNoneへ正規化してfloatを返す"""
     if val is None or isinstance(val, bool):

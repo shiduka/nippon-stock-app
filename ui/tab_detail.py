@@ -5,7 +5,7 @@ import streamlit as st
 from supabase import Client
 from ui.db import fetch_in_chunks, get_latest_market_indices
 from ui.scoring import evaluate_red_flags, format_market_cap
-from ui.scoring_models import score_long, score_mid, score_short
+from ui.scoring_models import get_action_label, score_long, score_mid, score_short
 
 
 def _build_pro_chart(df_prices: pd.DataFrame):
@@ -82,9 +82,10 @@ def _fmt_num(val, suffix: str = "", digits: int = 2, plus: bool = False) -> str:
 
 
 def _render_score_card(col, title: str, res: dict):
-    """3時間軸スコアの1カードを描画する"""
+    """3時間軸スコアとアクション目安の1カードを描画する"""
     rank = res["rank"]
     score_v = res["score"]
+    action = get_action_label(res)
     color = {"S": "#00c853", "A": "#4cc9f0", "B": "#ffa421", "C": "#ff7f50", "除外": "#ff4b4b"}.get(rank, "#888")
     score_txt = "0点 (除外)" if res["disqualified"] else (f"{score_v:.1f}点 ({rank})" if score_v is not None else "算出不可")
     with col:
@@ -93,6 +94,7 @@ def _render_score_card(col, title: str, res: dict):
             <div style="text-align:center; border:1px solid {color}; border-radius:10px; padding:8px 10px; margin-bottom:8px;">
                 <div style="font-size:0.8rem; opacity:0.85;">{title}</div>
                 <div style="font-size:1.35rem; font-weight:700; color:{color};">{score_txt}</div>
+                <div style="font-size:0.85rem; margin-top:2px;">{action}</div>
             </div>
             """,
             unsafe_allow_html=True,

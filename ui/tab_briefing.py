@@ -7,6 +7,82 @@ from ui.db import (
     get_latest_market_indices,
     get_today_signals,
 )
+from ui.scoring_models import get_action_label, score_long, score_mid, score_short
+
+
+def _attach_favorite_scores(supabase: Client, favs: list, indices: list) -> list:
+    """お気に入り銘柄（少数）に対して短期・中期・長期スコアとアクション目安を付与する"""
+    if not favs:
+        return favs
+    tickers = [f["ticker_symbol"] for f in favs]
+    comps = {c["ticker_symbol"]: c for c in fetch_in_chunks(supabase, "companies", "*", "ticker_symbol", tickers)}
+    funds = {}
+    try:
+        funds = {r["ticker_symbol"]: r for r in fetch_in_chunks(supabase, "company_fundamentals", "*", "ticker_symbol", tickers)}
+    except Exception:
+        pass
+    margins = {}
+    try:
+        m_res = supabase.table("margin_balances").select("report_date").order("report_date", desc=True).limit(1).execute()
+        if m_res.data:
+            margins = {
+                r["ticker_symbol"]: r
+                for r in fetch_in_chunks(supabase, "margin_balances", "*", "ticker_symbol", tickers, eq_filters={"report_date": m_res.data[0]["report_date"]})
+            }
+    except Exception:
+        pass
+    bens = {}
+    try:
+        for b in fetch_in_chunks(supabase, "shareholder_benefits", "*", "ticker_symbol", tickers, eq_filters={"is_active": True}):
+            bens.setdefault(b["ticker_symbol"], []).append(b)
+    except Exception:
+        pass
+    dl_map = {}
+    try:
+        for d in fetch_in_chunks(supabase, "delisting_watches", "*", "ticker_symbol", tickers, eq_filters={"status": "ACTIVE"}):
+            dl_map.setdefault(d["ticker_symbol"], []).append(d)
+    except Exception:
+        pass
+    reg_map = {}
+    try:
+        for r in fetch_in_chunks(supabase, "margin_regulations", "*", "ticker_symbol", tickers, eq_filters={"status": "ACTIVE"}):
+            reg_map.setdefault(r["ticker_symbol"], []).append(r)
+    except Exception:
+        pass
+
+    index_info = {}
+    for row in indices:
+        if row.get("symbol") == "^VIX":
+            index_info["vix"] = row.get("close_price")
+    try:
+        n_res = supabase.table("market_indices").select("trade_date, close_price").eq("symbol", "^N225").order("trade_date", desc=True).limit(6).execute()
+        if n_res.data and len(n_res.data) >= 6:
+            c_now, c_prev = float(n_res.data[0]["close_price"]), float(n_res.data[5]["close_price"])
+            if c_prev > 0:
+                index_info["n225_ret_5d"] = (c_now / c_prev - 1.0) * 100.0
+    except Exception:
+        pass
+
+    enriched = []
+    for f in favs:
+        t = f["ticker_symbol"]
+        pr = supabase.table("daily_stock_prices").select("trade_date, open_price, close_price, volume").eq("ticker_symbol", t).order("trade_date", desc=True).limit(90).execute()
+        df_p = pd.DataFrame(pr.data or [])
+        c = comps.get(t, {"ticker_symbol": t, "status": "ACTIVE"})
+        ss = score_short(c, df_p, margins.get(t), index_info, benefits=bens.get(t, []), delisting_watches=dl_map.get(t), margin_regs=reg_map.get(t))
+        sm = score_mid(c, df_p, funds.get(t), margins.get(t), delisting_watches=dl_map.get(t))
+        sl = score_long(c, df_p, funds.get(t), bens.get(t, []), delisting_watches=dl_map.get(t))
+        # 代表アクション（NGがあるか、最高スコアで目安表示）
+        item = dict(f)
+        item["score_s"] = "除外" if ss["disqualified"] else (f"{ss['score']:.0f}" if ss["score"] is not None else "-")
+        item["score_m"] = "除外" if sm["disqualified"] else (f"{sm['score']:.0f}" if sm["score"] is not None else "-")
+        item["score_l"] = "除外" if sl["disqualified"] else (f"{sl['score']:.0f}" if sl["score"] is not None else "-")
+        if dl_map.get(t):
+            item["action"] = "🔴 上場廃止警戒"
+        else:
+            item["action"] = get_action_label(sm)
+        enriched.append(item)
+    return enriched
 
 
 def _render_market_mood(indices: list):
@@ -101,6 +177,7 @@ def render_briefing_tab(supabase: Client):
                         st.session_state["selected_ticker_direct"] = f["ticker_symbol"]
                         st.toast(f"{f['company_name']} ({f['ticker_symbol']}) を選択しました。「🔍 個別銘柄プロ分析」タブを開いてください。")
 
+            favs = _attach_favorite_scores(supabase, favs, indices)
             df_fav = pd.DataFrame(favs)
             df_fav_disp = pd.DataFrame(
                 {
@@ -108,9 +185,10 @@ def render_briefing_tab(supabase: Client):
                     "銘柄名": df_fav["company_name"],
                     "終値": df_fav["close_price"].apply(lambda x: f"{x:,.1f}" if pd.notna(x) else "-"),
                     "前日比(%)": df_fav["pct_change"].apply(lambda x: f"{x:+.2f}%" if pd.notna(x) else "-"),
-                    "信用倍率": df_fav["margin_ratio"].apply(lambda x: f"{x:.2f}倍" if pd.notna(x) else "-"),
-                    "配当(%)": df_fav["dividend_yield"].apply(lambda x: f"{x:.2f}%" if pd.notna(x) and x > 0 else "-"),
-                    "次回決算": df_fav["next_earnings_date"].fillna("-"),
+                    "短": df_fav["score_s"],
+                    "中": df_fav["score_m"],
+                    "長": df_fav["score_l"],
+                    "中期目安": df_fav["action"],
                 }
             )
             st.dataframe(df_fav_disp, hide_index=True, use_container_width=True)
