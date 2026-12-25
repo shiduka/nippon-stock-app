@@ -15,23 +15,56 @@ from ui.scoring_models import score_long, score_mid, score_short
 from ui.tab_detail import render_stock_quick_preview
 
 
-def _apply_earnings_exclusion(supabase: Client, df: pd.DataFrame, exclude_earnings: bool) -> pd.DataFrame:
-    """決算7日以内の銘柄を除外する安全フィルタを適用する"""
-    if not exclude_earnings or df.empty or "ticker_symbol" not in df.columns:
+def _apply_earnings_exclusion(
+    supabase: Client,
+    df: pd.DataFrame,
+    exclude_earnings: bool,
+    exclude_delisting: bool = False,
+    exclude_extra_margin: bool = False,
+) -> pd.DataFrame:
+    """安全フィルタ（決算7日以内・上場廃止ウォッチ・増担保規制）を一括適用する"""
+    if df.empty or "ticker_symbol" not in df.columns:
         return df
-    today = datetime.date.today()
-    next_week = today + datetime.timedelta(days=7)
-    e_res = (
-        supabase.table("companies")
-        .select("ticker_symbol")
-        .gte("next_earnings_date", today.isoformat())
-        .lte("next_earnings_date", next_week.isoformat())
-        .execute()
-    )
-    e_tickers = {r["ticker_symbol"] for r in (e_res.data or [])}
-    if not e_tickers:
-        return df
-    return df[~df["ticker_symbol"].isin(e_tickers)].copy()
+    out = df
+
+    if exclude_earnings:
+        today = datetime.date.today()
+        next_week = today + datetime.timedelta(days=7)
+        e_res = (
+            supabase.table("companies")
+            .select("ticker_symbol")
+            .gte("next_earnings_date", today.isoformat())
+            .lte("next_earnings_date", next_week.isoformat())
+            .execute()
+        )
+        e_tickers = {r["ticker_symbol"] for r in (e_res.data or [])}
+        if e_tickers:
+            out = out[~out["ticker_symbol"].isin(e_tickers)]
+
+    if exclude_delisting:
+        try:
+            dl_rows = fetch_all_rows(supabase, "delisting_watches", "ticker_symbol", eq_filters={"status": "ACTIVE"})
+            dl_tickers = {r["ticker_symbol"] for r in dl_rows}
+            if dl_tickers:
+                out = out[~out["ticker_symbol"].isin(dl_tickers)]
+        except Exception:
+            pass
+
+    if exclude_extra_margin:
+        try:
+            reg_rows = fetch_all_rows(
+                supabase,
+                "margin_regulations",
+                "ticker_symbol",
+                eq_filters={"status": "ACTIVE", "regulation_type": "増担保"},
+            )
+            reg_tickers = {r["ticker_symbol"] for r in reg_rows}
+            if reg_tickers:
+                out = out[~out["ticker_symbol"].isin(reg_tickers)]
+        except Exception:
+            pass
+
+    return out.copy()
 
 
 def _show_result_table(supabase: Client, df_display: pd.DataFrame, filename: str, message: str, table_key: str):
@@ -93,7 +126,9 @@ def render_screener_tab(supabase: Client):
             label_visibility="collapsed",
         )
         st.markdown("---")
-        exclude_earnings = st.checkbox("🛡️ 決算7日以内を除外", value=False, help="決算跨ぎの急変動リスクを避けます")
+        exclude_delisting = st.checkbox("🛡️ 上場廃止ウォッチを除外", value=True, help="監理・整理・改善期間該当銘柄を自動で除外します")
+        exclude_extra_margin = st.checkbox("🚧 増担保規制を除外", value=False, help="JPX増担保規制中の銘柄を除外します（売禁は踏み上げ材料になり得るため対象外）")
+        exclude_earnings = st.checkbox("📅 決算7日以内を除外", value=False, help="決算跨ぎの急変動リスクを避けます")
 
     with content_col:
         if analysis_mode == "🏆 3時間軸スコアランキング":
@@ -131,6 +166,20 @@ def render_screener_tab(supabase: Client):
                         bens = fetch_all_rows(supabase, "shareholder_benefits", "ticker_symbol, record_month, min_shares", eq_filters={"is_active": True})
                         for b in bens:
                             ben_map.setdefault(b["ticker_symbol"], []).append(b)
+
+                    # 上場廃止ウォッチ・信用規制の一括取得
+                    dl_map = {}
+                    try:
+                        for d in fetch_all_rows(supabase, "delisting_watches", "ticker_symbol, watch_type", eq_filters={"status": "ACTIVE"}):
+                            dl_map.setdefault(d["ticker_symbol"], []).append(d)
+                    except Exception:
+                        pass
+                    reg_map = {}
+                    try:
+                        for r in fetch_all_rows(supabase, "margin_regulations", "ticker_symbol, regulation_type, margin_rate", eq_filters={"status": "ACTIVE"}):
+                            reg_map.setdefault(r["ticker_symbol"], []).append(r)
+                    except Exception:
+                        pass
 
                     # 短期は出来高急増/信用好取組/シグナル該当の有力候補（最大300銘柄）に絞って移動平均まで高速計算
                     results = []
@@ -195,6 +244,8 @@ def render_screener_tab(supabase: Client):
                                 e_anom_map.get(t),
                                 b_anom_map.get(t),
                                 ben_map.get(t, []),
+                                delisting_watches=dl_map.get(t),
+                                margin_regs=reg_map.get(t),
                             )
                             if res["disqualified"]:
                                 ng_count += 1
@@ -215,9 +266,9 @@ def render_screener_tab(supabase: Client):
                             p = latest_price_map.get(t)
                             df_p = pd.DataFrame([p]) if p else pd.DataFrame()
                             if is_mid:
-                                res = score_mid(comp, df_p, fund_map.get(t), margin_map.get(t))
+                                res = score_mid(comp, df_p, fund_map.get(t), margin_map.get(t), delisting_watches=dl_map.get(t))
                             else:
-                                res = score_long(comp, df_p, fund_map.get(t), ben_map.get(t, []))
+                                res = score_long(comp, df_p, fund_map.get(t), ben_map.get(t, []), delisting_watches=dl_map.get(t))
                             if res["disqualified"]:
                                 ng_count += 1
                                 continue
@@ -236,7 +287,7 @@ def render_screener_tab(supabase: Client):
                         st.info("該当する算出可能銘柄がありませんでした。")
                         return
                     df_r = pd.DataFrame(results)
-                    df_r = _apply_earnings_exclusion(supabase, df_r, exclude_earnings)
+                    df_r = _apply_earnings_exclusion(supabase, df_r, exclude_earnings, exclude_delisting, exclude_extra_margin)
                     df_r = df_r.sort_values("score", ascending=False).head(top_n)
                     df_disp = pd.DataFrame({
                         "コード": df_r["ticker_symbol"],
@@ -283,7 +334,7 @@ def render_screener_tab(supabase: Client):
                 .reset_index()
             )
             df_conf = grp[grp["strategy_count"] >= 2].copy()
-            df_conf = _apply_earnings_exclusion(supabase, df_conf, exclude_earnings)
+            df_conf = _apply_earnings_exclusion(supabase, df_conf, exclude_earnings, exclude_delisting, exclude_extra_margin)
             if df_conf.empty:
                 st.info("条件に該当するコンフルエンス銘柄はありませんでした。")
                 return
@@ -330,7 +381,7 @@ def render_screener_tab(supabase: Client):
                 ].copy()
                 if min_roe > 0:
                     df_hit = df_hit[(df_hit["roe"].notna()) & (df_hit["roe"] >= min_roe)]
-                df_hit = _apply_earnings_exclusion(supabase, df_hit, exclude_earnings)
+                df_hit = _apply_earnings_exclusion(supabase, df_hit, exclude_earnings, exclude_delisting, exclude_extra_margin)
                 if df_hit.empty:
                     st.info("条件に一致する銘柄は見つかりませんでした。")
                     return
@@ -387,7 +438,7 @@ def render_screener_tab(supabase: Client):
                     & (df_f["trailing_pe"] > 0)
                     & (df_f["trailing_pe"] <= max_pe)
                 ].copy()
-                df_hit = _apply_earnings_exclusion(supabase, df_hit, exclude_earnings)
+                df_hit = _apply_earnings_exclusion(supabase, df_hit, exclude_earnings, exclude_delisting, exclude_extra_margin)
                 if df_hit.empty:
                     st.info("条件に一致する銘柄は見つかりませんでした。")
                     return
@@ -443,7 +494,7 @@ def render_screener_tab(supabase: Client):
                             df_prices = pd.DataFrame(prices)
                     df_m = pd.merge(df_ben, pd.DataFrame(comps), on="ticker_symbol", how="left")
                     df_m = pd.merge(df_m, df_prices, on="ticker_symbol", how="left")
-                    df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings)
+                    df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings, exclude_delisting, exclude_extra_margin)
                     df_disp = df_m[["ticker_symbol", "company_name", "min_shares", "close_price", "benefit_summary"]]
                     df_disp.columns = ["コード", "銘柄名", "最低株数", "終値 (円)", "優待内容"]
                     st.session_state["cached_benefits"] = {
@@ -496,7 +547,7 @@ def render_screener_tab(supabase: Client):
                 df_m = pd.merge(df_margin, pd.DataFrame(comps), on="ticker_symbol", how="left")
                 df_m = pd.merge(df_m, df_prices, on="ticker_symbol", how="left")
                 df_m = df_m[~df_m["ticker_symbol"].isin(ben_tickers)].copy()
-                df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings)
+                df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings, exclude_delisting, exclude_extra_margin)
                 df_m = df_m.sort_values("margin_ratio", ascending=True)
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "margin_ratio", "margin_sell_volume", "margin_buy_volume", "close_price"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "信用倍率", "売残", "買残", "終値 (円)"]
@@ -538,7 +589,7 @@ def render_screener_tab(supabase: Client):
                         df_prices = pd.DataFrame(prices)
                 df_m = pd.merge(df_margin, pd.DataFrame(comps), on="ticker_symbol", how="left")
                 df_m = pd.merge(df_m, df_prices, on="ticker_symbol", how="left")
-                df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings)
+                df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings, exclude_delisting, exclude_extra_margin)
                 df_m = df_m.sort_values("margin_buy_volume_change", ascending=True)
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "margin_buy_volume", "margin_buy_volume_change", "margin_ratio", "close_price"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "買残", "前週比 (株)", "信用倍率", "終値 (円)"]
@@ -636,7 +687,7 @@ def render_screener_tab(supabase: Client):
                 else:
                     df_f = df_m[(df_m["prev_volume"] < 10000) & (df_m["volume"] >= 50000) & (df_m["price_change"] > 0)].copy()
                     df_f = df_f.sort_values("volume", ascending=False)
-                df_f = _apply_earnings_exclusion(supabase, df_f, exclude_earnings)
+                df_f = _apply_earnings_exclusion(supabase, df_f, exclude_earnings, exclude_delisting, exclude_extra_margin)
                 if df_f.empty:
                     st.info("該当銘柄はありませんでした。")
                     return
@@ -715,7 +766,7 @@ def render_screener_tab(supabase: Client):
                     df_p["ticker_symbol"].tolist(),
                 )
                 df_m = pd.merge(df_p, pd.DataFrame(comps), on="ticker_symbol", how="left")
-                df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings)
+                df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings, exclude_delisting, exclude_extra_margin)
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "close_price", "price_change", "volume", "dividend_yield"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "終値 (円)", "前日比", "出来高", "配当利回り(%)"]
                 _show_result_table(supabase, df_disp, f"under_50k_{l_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (※出来高5万株以上 / {l_date})", "under_50k")

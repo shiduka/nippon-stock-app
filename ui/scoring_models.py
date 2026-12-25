@@ -168,6 +168,8 @@ def score_short(
     benefit_anom: dict = None,
     benefits: list = None,
     today: datetime.date = None,
+    delisting_watches: list = None,
+    margin_regs: list = None,
 ) -> dict:
     """短期モデル（数日〜数週間・100点満点）を算出する"""
     today = today or datetime.date.today()
@@ -177,6 +179,9 @@ def score_short(
     # 足切り（NG条件）
     if company and company.get("status") not in (None, "ACTIVE"):
         ng.append("S-NG1: 上場廃止・非アクティブ")
+    if delisting_watches:
+        w_types = " / ".join(sorted({d.get("watch_type", "監視対象") for d in delisting_watches}))
+        ng.append(f"S-NG0: 上場廃止ウォッチ該当（{w_types}）")
     if ps:
         if (ps["avg_vol_5"] is not None and ps["avg_vol_5"] < 50000) or (ps["turnover"] < 30_000_000):
             ng.append("S-NG2: 流動性不足（5日平均出来高5万株未満または売買代金3,000万円未満）")
@@ -310,7 +315,15 @@ def score_short(
         max_p += e_max
         breakdown["地合い・イベント"] = f"{e_earned:.0f}/{e_max:.0f}"
 
-    return _finalize(earned, max_p, breakdown, ng, SHORT_CHECKLIST)
+    result = _finalize(earned, max_p, breakdown, ng, SHORT_CHECKLIST)
+    # 増担保規制中は買い勢いが鈍りやすいため、短期スコアに警戒減点(-10点)を適用
+    if result["score"] is not None and margin_regs:
+        if any(r.get("regulation_type") == "増担保" for r in margin_regs):
+            penalized = round(max(0.0, result["score"] - 10.0), 1)
+            result["score"] = penalized
+            result["rank"] = _get_rank(penalized, False)
+            result["breakdown"]["増担保警戒"] = "-10"
+    return result
 
 
 def score_mid(
@@ -318,6 +331,7 @@ def score_mid(
     df_prices: pd.DataFrame,
     fundamental: dict = None,
     margin: dict = None,
+    delisting_watches: list = None,
 ) -> dict:
     """中期モデル（数ヶ月〜1年・100点満点）を算出する"""
     ps = _calc_price_stats(df_prices)
@@ -339,6 +353,9 @@ def score_mid(
     # 足切り（NG条件）
     if company and company.get("status") not in (None, "ACTIVE"):
         ng.append("M-NG1: 上場廃止・非アクティブ")
+    if delisting_watches:
+        w_types = " / ".join(sorted({d.get("watch_type", "監視対象") for d in delisting_watches}))
+        ng.append(f"M-NG0: 上場廃止ウォッチ該当（{w_types}）")
     if opm is not None and opm < 0:
         ng.append(f"M-NG2: 本業赤字（営業利益率{opm:.1f}%）")
     if rg is not None and rg < -10.0:
@@ -438,6 +455,7 @@ def score_long(
     df_prices: pd.DataFrame,
     fundamental: dict = None,
     benefits: list = None,
+    delisting_watches: list = None,
 ) -> dict:
     """長期モデル（1年以上・100点満点）を算出する"""
     ps = _calc_price_stats(df_prices)
@@ -461,6 +479,9 @@ def score_long(
     # 足切り（NG条件）
     if company and company.get("status") not in (None, "ACTIVE"):
         ng.append("L-NG1: 上場廃止・非アクティブ")
+    if delisting_watches:
+        w_types = " / ".join(sorted({d.get("watch_type", "監視対象") for d in delisting_watches}))
+        ng.append(f"L-NG0: 上場廃止ウォッチ該当（{w_types}）")
     if has_benefit and opm is not None and opm < 0 and (div_y is None or div_y <= 0):
         ng.append("L-NG2: 赤字・無配の優待罠")
     if payout is not None and payout > 100.0:
