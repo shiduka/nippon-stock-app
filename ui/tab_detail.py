@@ -236,6 +236,42 @@ def render_stock_quick_preview(supabase: Client, ticker: str, key_prefix: str = 
     if red_flags:
         st.warning("⚠️ **警戒・地雷フラグ:**\n" + "\n".join(f"- {rf}" for rf in red_flags))
 
+    # 売禁・増担保規制および上場廃止ウォッチのアラート表示（テーブル未作成時は安全にスキップ）
+    try:
+        dl_res = (
+            supabase.table("delisting_watches")
+            .select("watch_type, designated_date, note")
+            .eq("ticker_symbol", ticker)
+            .eq("status", "ACTIVE")
+            .execute()
+        )
+        if dl_res.data:
+            msgs = [
+                f"{d['watch_type']}（指定/公表: {d.get('designated_date') or '-'}）{(' / ' + d['note']) if d.get('note') else ''}"
+                for d in dl_res.data
+            ]
+            st.error("🚨 **上場廃止ウォッチ該当:**\n" + "\n".join(f"- {m}" for m in msgs))
+    except Exception:
+        pass
+
+    try:
+        reg_res = (
+            supabase.table("margin_regulations")
+            .select("regulation_type, regulation_date, margin_rate, source, note")
+            .eq("ticker_symbol", ticker)
+            .eq("status", "ACTIVE")
+            .order("regulation_date", desc=True)
+            .execute()
+        )
+        if reg_res.data:
+            msgs = []
+            for r in reg_res.data:
+                rate_str = f" ({r['margin_rate']:.0f}%)" if r.get("margin_rate") else ""
+                msgs.append(f"[{r.get('source', '')}] **{r['regulation_type']}{rate_str}**（{r.get('regulation_date') or '-'}）")
+            st.warning("🚧 **信用取引規制（売禁・増担保等）実施中:**\n" + "\n".join(f"- {m}" for m in msgs))
+    except Exception:
+        pass
+
     # 主要KPI
     col1, col2, col3, col4 = st.columns(4)
     if latest_price:

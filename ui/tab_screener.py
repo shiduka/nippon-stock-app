@@ -83,6 +83,8 @@ def render_screener_tab(supabase: Client):
                 "🎁 株主優待スクリーナー",
                 "📈 踏み上げ期待 (好取組)",
                 "📉 しこり玉解消 (買い残減少)",
+                "🚨 売禁・増担保規制",
+                "⚠️ 上場廃止ウォッチ",
                 "📊 出来高急増 (ブレイクアウト)",
                 "💤 閑散からの底打ち (初動)",
                 "📅 1週間以内に決算発表",
@@ -541,6 +543,69 @@ def render_screener_tab(supabase: Client):
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "margin_buy_volume", "margin_buy_volume_change", "margin_ratio", "close_price"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "買残", "前週比 (株)", "信用倍率", "終値 (円)"]
                 _show_result_table(supabase, df_disp, f"margin_clear_{latest_report_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (信用基準日: {latest_report_date})", "margin_clear")
+
+        elif analysis_mode == "🚨 売禁・増担保規制":
+            st.subheader("🚨 売禁・貸株注意喚起・増担保規制モニター")
+            st.write("日証金（JSF）・JPXが公表している規制実施中（`ACTIVE`）の銘柄一覧です。")
+            with st.spinner("規制情報を取得中..."):
+                try:
+                    reg_rows = fetch_all_rows(supabase, "margin_regulations", "*", eq_filters={"status": "ACTIVE"})
+                except Exception:
+                    st.warning("margin_regulations テーブルがまだ作成されていません（002 SQLを実行してください）。")
+                    return
+                if not reg_rows:
+                    st.info("現在、実施中の規制データはありません（fetch_regulations_and_delisting.py を実行してください）。")
+                    return
+                df_r = pd.DataFrame(reg_rows)
+                type_opts = ["すべて"] + sorted(df_r["regulation_type"].dropna().unique().tolist())
+                sel_type = st.selectbox("規制種別で絞り込み", type_opts)
+                if sel_type != "すべて":
+                    df_r = df_r[df_r["regulation_type"] == sel_type]
+                comps = fetch_in_chunks(supabase, "companies", "ticker_symbol, company_name, sector_33", "ticker_symbol", df_r["ticker_symbol"].tolist())
+                df_m = pd.merge(df_r, pd.DataFrame(comps), on="ticker_symbol", how="left")
+                df_m = df_m.sort_values("regulation_date", ascending=False)
+                df_disp = pd.DataFrame({
+                    "コード": df_m["ticker_symbol"],
+                    "銘柄名": df_m["company_name"].fillna("-"),
+                    "業種": df_m["sector_33"].fillna("-"),
+                    "規制種別": df_m["regulation_type"],
+                    "保証金率(%)": df_m["margin_rate"].apply(lambda x: f"{x:.0f}%" if pd.notna(x) else "-"),
+                    "出典": df_m["source"],
+                    "実施/通知日": df_m["regulation_date"],
+                    "備考": df_m["note"].fillna("-"),
+                })
+                _show_result_table(supabase, df_disp, "margin_regulations.csv", f"規制実施中: **{len(df_disp)}件**", "margin_regs")
+
+        elif analysis_mode == "⚠️ 上場廃止ウォッチ":
+            st.subheader("⚠️ 上場廃止ウォッチ（監理・整理・改善期間）")
+            st.write("JPX公表の監理銘柄・整理銘柄・上場維持基準の改善期間該当銘柄です。中長期投資の地雷回避に活用できます。")
+            with st.spinner("ウォッチ一覧を取得中..."):
+                try:
+                    dl_rows = fetch_all_rows(supabase, "delisting_watches", "*", eq_filters={"status": "ACTIVE"})
+                except Exception:
+                    st.warning("delisting_watches テーブルがまだ作成されていません（002 SQLを実行してください）。")
+                    return
+                if not dl_rows:
+                    st.info("現在、該当データはありません（fetch_regulations_and_delisting.py を実行してください）。")
+                    return
+                df_d = pd.DataFrame(dl_rows)
+                type_opts = ["すべて"] + sorted(df_d["watch_type"].dropna().unique().tolist())
+                sel_type = st.selectbox("区分で絞り込み", type_opts)
+                if sel_type != "すべて":
+                    df_d = df_d[df_d["watch_type"] == sel_type]
+                comps = fetch_in_chunks(supabase, "companies", "ticker_symbol, company_name, sector_33", "ticker_symbol", df_d["ticker_symbol"].tolist())
+                df_m = pd.merge(df_d, pd.DataFrame(comps), on="ticker_symbol", how="left")
+                df_m = df_m.sort_values(["watch_type", "designated_date"], ascending=[True, False])
+                df_disp = pd.DataFrame({
+                    "コード": df_m["ticker_symbol"],
+                    "銘柄名": df_m["company_name"].fillna("-"),
+                    "業種": df_m["sector_33"].fillna("-"),
+                    "区分": df_m["watch_type"],
+                    "市場": df_m["market"].fillna("-"),
+                    "指定/公表日": df_m["designated_date"].fillna("-"),
+                    "備考": df_m["note"].fillna("-"),
+                })
+                _show_result_table(supabase, df_disp, "delisting_watches.csv", f"ウォッチ対象: **{len(df_disp)}件**", "delisting_watches")
 
         elif analysis_mode in ("📊 出来高急増 (ブレイクアウト)", "💤 閑散からの底打ち (初動)"):
             is_surge = analysis_mode == "📊 出来高急増 (ブレイクアウト)"

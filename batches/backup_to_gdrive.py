@@ -20,6 +20,8 @@ TARGET_TABLES = [
     "market_indices",
     "company_fundamentals",
     "signal_history",
+    "margin_regulations",
+    "delisting_watches",
 ]
 
 # 最新マスタースナップショットとして保存するテーブル一覧
@@ -30,6 +32,8 @@ MASTER_SNAPSHOT_TABLES = [
     "anomaly_analysis_results",
     "earnings_anomaly_results",
     "company_fundamentals",
+    "margin_regulations",
+    "delisting_watches",
 ]
 
 # 世代バックアップの保持数

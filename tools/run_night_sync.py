@@ -137,6 +137,16 @@ def main():
     else:
         print("  -> 最新のためスキップします。")
 
+    # 4.5. 売禁・増担保規制 / 上場廃止ウォッチの更新（テーブル作成済みの場合のみ）
+    if table_exists(supabase, "margin_regulations") and table_exists(supabase, "delisting_watches"):
+        print("\n[規制・上場廃止ウォッチ] JPX/日証金から最新情報を更新します...")
+        try:
+            run_python_script("batches/fetch_regulations_and_delisting.py")
+        except Exception as e:
+            print(f"  ! 規制・上場廃止ウォッチ更新でエラーが発生しましたが、同期を続行します: {e}")
+    else:
+        print("\n[規制・上場廃止ウォッチ] テーブル未作成のためスキップします。")
+
     # 5. Muse Bridge から投資情報ファイルを取り込み（_投資情報_*.md のみ対象）
     bridge_dir = Path(os.environ.get("MUSE_BRIDGE_ROOT", r"G:\マイドライブ\_Muse_Bridge")) / "from_Muse"
     if bridge_dir.exists():

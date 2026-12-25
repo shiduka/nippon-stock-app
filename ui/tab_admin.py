@@ -16,6 +16,8 @@ def render_admin_tab(supabase: Client):
             ("market_indices", "🌐 市場指数 (9指数)", "trade_date", "平日18:00 (GitHub Actions)"),
             ("company_fundamentals", "💼 財務・バリュエーション", "updated_at", "ローカル / 月次更新"),
             ("margin_balances", "💹 信用残高", "report_date", "ローカル実行 (WAF回避)"),
+            ("margin_regulations", "🚨 売禁・増担保規制", "regulation_date", "夜間同期 (JPX/日証金)"),
+            ("delisting_watches", "⚠️ 上場廃止ウォッチ", "designated_date", "夜間同期 (JPX)"),
             ("shareholder_benefits", "🎁 株主優待", None, "毎月15日 (GitHub Actions)"),
             ("signal_history", "🔥 シグナル勝敗履歴", "signal_date", "夜間同期で自動記録・検証"),
             ("anomaly_analysis_results", "🎯 優待アノマリー", None, "ローカル10年分析"),
