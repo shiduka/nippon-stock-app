@@ -100,6 +100,166 @@ def _show_result_table(supabase: Client, df_display: pd.DataFrame, filename: str
                 render_stock_quick_preview(supabase, ticker, key_prefix=f"scr_{table_key}")
 
 
+def _render_intraday_candidates(
+    supabase: Client,
+    exclude_earnings: bool,
+    exclude_delisting: bool,
+    exclude_extra_margin: bool,
+):
+    """複数戦略・流動性・値幅を組み合わせた日中トレード候補一覧を描画する"""
+    st.subheader("☀️ 日中トレード候補（複数戦略 × 流動性 × 値幅）")
+    st.write(
+        "日中取引に向く戦略（出来高急増・踏み上げ期待・しこり玉解消など）の重複に加え、"
+        "板の厚さ（売買代金）と直近の日中値幅から翌営業日の監視候補を抽出します。"
+    )
+    st.info(
+        "※ 過去10年バックテストでは「翌日寄付きで無条件に機械買い＋固定損切り/利確」の平均期待値はマイナス傾向（保守判定）でした。"
+        "この一覧は**寄付き後5〜15分の値動きや押し目・高値抜けを確認する監視リスト**としてご活用ください。"
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    min_val_oku = c1.number_input("最低売買代金 (億円)", min_value=0.5, max_value=100.0, value=3.0, step=0.5)
+    min_strat_cnt = c2.selectbox("最低ヒット戦略数", [1, 2, 3], index=0, help="重複数が多い順に上位表示されます")
+    sl_pct = c3.number_input("損切り目安 (%)", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
+    tp_pct = c4.number_input("利確目安 (%)", min_value=1.0, max_value=20.0, value=4.0, step=0.5)
+
+    # 日中向けを優先しつつ、必要に応じて全戦略も選べるようにする
+    all_strats = ["出来高急増", "踏み上げ期待", "しこり玉解消", "4K企業候補", "閑散底打ち"]
+    target_strats = st.multiselect(
+        "対象とする戦略（複数選択可）",
+        options=all_strats,
+        default=["出来高急増", "踏み上げ期待", "しこり玉解消"],
+        help="値幅と注目度が出やすい短期・需給系戦略を初期選択しています。",
+    )
+    if not target_strats:
+        st.warning("対象戦略を1つ以上選択してください。")
+        return
+
+    with st.spinner("日中トレード候補を集計中..."):
+        sig_date, sig_rows = get_today_signals(supabase)
+        if not sig_rows:
+            st.info("シグナル履歴がありません。record_and_evaluate_signals.py を実行してください。")
+            return
+
+        df_sig = pd.DataFrame(sig_rows)
+        df_sig = df_sig[df_sig["strategy_name"].isin(target_strats)].copy()
+        if df_sig.empty:
+            st.info("選択した戦略に該当するシグナルがありませんでした。")
+            return
+
+        grp = (
+            df_sig.groupby("ticker_symbol")
+            .agg(
+                strategy_count=("strategy_name", "nunique"),
+                strategies=("strategy_name", lambda s: " / ".join(sorted(set(s)))),
+            )
+            .reset_index()
+        )
+        df_cand = grp[grp["strategy_count"] >= min_strat_cnt].copy()
+        if df_cand.empty:
+            st.info(f"ヒット戦略数 {min_strat_cnt} 以上の候補は見つかりませんでした。条件を緩めてお試しください。")
+            return
+
+        # 安全フィルタを適用（上場廃止ウォッチ・増担保規制・決算7日以内）
+        df_cand = _apply_earnings_exclusion(supabase, df_cand, exclude_earnings, exclude_delisting, exclude_extra_margin)
+        if df_cand.empty:
+            st.info("安全フィルタ適用後に残る候補がありませんでした。")
+            return
+
+        cand_tickers = df_cand["ticker_symbol"].tolist()
+        dates = get_latest_trade_dates(supabase, n=5)
+        if not dates:
+            st.info("株価データが見つかりませんでした。")
+            return
+
+        latest_date = dates[0]
+        oldest_date = dates[-1]
+        # 直近5営業日の日足を取得して売買代金と平均日中レンジ(%)を算出
+        p_rows = []
+        for i in range(0, len(cand_tickers), 150):
+            chunk = cand_tickers[i : i + 150]
+            res = (
+                supabase.table("daily_stock_prices")
+                .select("ticker_symbol, trade_date, open_price, high_price, low_price, close_price, volume")
+                .in_("ticker_symbol", chunk)
+                .gte("trade_date", oldest_date)
+                .lte("trade_date", latest_date)
+                .execute()
+            )
+            if res.data:
+                p_rows.extend(res.data)
+
+        if not p_rows:
+            st.info("対象銘柄の直近株価データが見つかりませんでした。")
+            return
+
+        df_p = pd.DataFrame(p_rows)
+        for col in ["open_price", "high_price", "low_price", "close_price", "volume"]:
+            df_p[col] = pd.to_numeric(df_p[col], errors="coerce")
+
+        # 銘柄ごとの直近5営業日平均レンジ(%)を計算
+        df_p["intraday_range_pct"] = (
+            (df_p["high_price"] - df_p["low_price"]) / df_p["close_price"].replace(0, pd.NA) * 100.0
+        )
+        df_range = (
+            df_p.groupby("ticker_symbol")["intraday_range_pct"]
+            .mean()
+            .reset_index()
+            .rename(columns={"intraday_range_pct": "avg_range_5d"})
+        )
+        df_latest = df_p[df_p["trade_date"] == latest_date][["ticker_symbol", "close_price", "volume"]].copy()
+        df_latest["val_oku"] = (df_latest["close_price"] * df_latest["volume"]) / 100_000_000.0
+
+        comps = fetch_in_chunks(
+            supabase,
+            "companies",
+            "ticker_symbol, company_name, sector_33, next_earnings_date",
+            "ticker_symbol",
+            cand_tickers,
+        )
+        df_m = pd.merge(df_cand, df_latest, on="ticker_symbol", how="inner")
+        df_m = pd.merge(df_m, df_range, on="ticker_symbol", how="left")
+        df_m = pd.merge(df_m, pd.DataFrame(comps), on="ticker_symbol", how="left")
+
+        # 流動性フィルタ（売買代金）を適用
+        df_m = df_m[df_m["val_oku"].fillna(0) >= min_val_oku].copy()
+        if df_m.empty:
+            st.info(f"売買代金 {min_val_oku:.1f}億円 以上の候補は見つかりませんでした。")
+            return
+
+        # 損切り・利確の参考価格（終値基準）を算出
+        df_m["sl_price"] = (df_m["close_price"] * (1.0 - sl_pct / 100.0)).round(1)
+        df_m["tp_price"] = (df_m["close_price"] * (1.0 + tp_pct / 100.0)).round(1)
+        df_m = df_m.sort_values(
+            ["strategy_count", "avg_range_5d", "val_oku"],
+            ascending=[False, False, False],
+            na_position="last",
+        )
+
+        df_disp = pd.DataFrame(
+            {
+                "コード": df_m["ticker_symbol"],
+                "銘柄名": df_m["company_name"].fillna("-"),
+                "業種": df_m["sector_33"].fillna("-"),
+                "終値(円)": df_m["close_price"].round(1),
+                "売買代金(億円)": df_m["val_oku"].round(1),
+                "5日平均値幅(%)": df_m["avg_range_5d"].round(2),
+                "重複数": df_m["strategy_count"],
+                "ヒット戦略": df_m["strategies"],
+                f"損切り目安(-{sl_pct:g}%)": df_m["sl_price"],
+                f"利確目安(+{tp_pct:g}%)": df_m["tp_price"],
+                "次回決算日": df_m["next_earnings_date"].fillna("-"),
+            }
+        )
+        _show_result_table(
+            supabase,
+            df_disp,
+            f"intraday_candidates_{sig_date}.csv",
+            f"日中監視候補: **{len(df_disp)}銘柄** (シグナル基準日: {sig_date} / 株価基準日: {latest_date})",
+            "intraday_candidates",
+        )
+
+
 def render_screener_tab(supabase: Client):
     """戦略スクリーナータブを描画する"""
     menu_col, content_col = st.columns([1.05, 3.95])
@@ -108,6 +268,7 @@ def render_screener_tab(supabase: Client):
         analysis_mode = st.radio(
             "条件を選択",
             [
+                "☀️ 日中トレード候補",
                 "🔥 コンフルエンス (複数重複)",
                 "💎 4K企業 (高成長×高収益)",
                 "🛡️ 割安高配当 (バリュー)",
@@ -129,7 +290,15 @@ def render_screener_tab(supabase: Client):
         exclude_earnings = st.checkbox("📅 決算7日以内を除外", value=False, help="決算跨ぎの急変動リスクを避けます")
 
     with content_col:
-        if analysis_mode == "🔥 コンフルエンス (複数重複)":
+        if analysis_mode == "☀️ 日中トレード候補":
+            _render_intraday_candidates(
+                supabase,
+                exclude_earnings=exclude_earnings,
+                exclude_delisting=exclude_delisting,
+                exclude_extra_margin=exclude_extra_margin,
+            )
+
+        elif analysis_mode == "🔥 コンフルエンス (複数重複)":
             st.subheader("🔥 コンフルエンス（複数シグナル重複）")
             st.write("最新営業日に2つ以上の戦略で同時にヒットした銘柄を抽出します。複数の優位性が重なる局面を捉えます。")
             sig_date, sig_rows = get_today_signals(supabase)
