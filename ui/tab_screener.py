@@ -12,6 +12,7 @@ from ui.db import (
 )
 from ui.scoring import format_market_cap
 from ui.scoring_models import score_long, score_mid, score_short
+from ui.tab_detail import render_stock_quick_preview
 
 
 def _apply_earnings_exclusion(supabase: Client, df: pd.DataFrame, exclude_earnings: bool) -> pd.DataFrame:
@@ -33,17 +34,38 @@ def _apply_earnings_exclusion(supabase: Client, df: pd.DataFrame, exclude_earnin
     return df[~df["ticker_symbol"].isin(e_tickers)].copy()
 
 
-def _show_result_table(df_display: pd.DataFrame, filename: str, message: str):
-    """検索結果テーブルとCSVダウンロードボタンを共通表示する"""
+def _show_result_table(supabase: Client, df_display: pd.DataFrame, filename: str, message: str, table_key: str):
+    """検索結果テーブル（行クリックでチャート表示）とCSVダウンロードボタンを共通表示する"""
     st.success(message)
-    st.dataframe(df_display, hide_index=True, use_container_width=True)
+    st.caption("💡 行をクリック／タップすると、下にその銘柄のチャート・3時間軸スコア・お気に入りボタンが表示されます。")
+
+    event = st.dataframe(
+        df_display,
+        hide_index=True,
+        use_container_width=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"tbl_{table_key}",
+    )
+
     csv_bytes = df_display.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
         label="📥 CSVダウンロード",
         data=csv_bytes,
         file_name=filename,
         mime="text/csv",
+        key=f"dl_{table_key}",
     )
+
+    # 選択された行があればチャート＆詳細をその場に表示
+    selected_rows = event.selection.rows if event and getattr(event, "selection", None) else []
+    if selected_rows and "コード" in df_display.columns:
+        row_idx = selected_rows[0]
+        if 0 <= row_idx < len(df_display):
+            ticker = str(df_display.iloc[row_idx]["コード"])
+            st.markdown("---")
+            with st.spinner(f"{ticker} の詳細・チャートを読み込み中..."):
+                render_stock_quick_preview(supabase, ticker, key_prefix=f"scr_{table_key}")
 
 
 def render_screener_tab(supabase: Client):
@@ -224,11 +246,22 @@ def render_screener_tab(supabase: Client):
                         "内訳": df_r["detail"],
                     })
                     msg = f"{horizon} TOP{len(df_disp)}（算出 {len(results):,}銘柄 / 足切り除外 {ng_count:,}銘柄）"
-                    _show_result_table(df_disp, "score_ranking.csv", msg)
-                    if "短期" in horizon:
-                        st.caption("※短期ランキングは売買代金上位150銘柄＋本日シグナル点灯銘柄（最大300銘柄）を対象に高速採点しています。個別銘柄の精密スコアは「🔍 個別銘柄プロ分析」タブで確認できます。")
-                    else:
-                        st.caption("※中期・長期ランキングは全アクティブ銘柄の財務・優待・信用・最新株価から一括採点しています（移動平均等のチャート加点は個別銘柄タブで反映）。")
+                    caption_txt = (
+                        "※短期ランキングは売買代金上位150銘柄＋本日シグナル点灯銘柄（最大300銘柄）を対象に高速採点しています。個別銘柄の精密スコアは行をクリックして確認できます。"
+                        if "短期" in horizon
+                        else "※中期・長期ランキングは全アクティブ銘柄の財務・優待・信用・最新株価から一括採点しています（移動平均等のチャート加点は行をクリックして確認できます）。"
+                    )
+                    st.session_state["cached_score_rank"] = {
+                        "horizon": horizon,
+                        "df": df_disp,
+                        "msg": msg,
+                        "caption": caption_txt,
+                    }
+
+            cached_rank = st.session_state.get("cached_score_rank")
+            if cached_rank and cached_rank.get("horizon") == horizon:
+                _show_result_table(supabase, cached_rank["df"], "score_ranking.csv", cached_rank["msg"], "score_ranking")
+                st.caption(cached_rank["caption"])
 
         elif analysis_mode == "🔥 コンフルエンス (複数重複)":
             st.subheader("🔥 コンフルエンス（複数シグナル重複）")
@@ -263,7 +296,7 @@ def render_screener_tab(supabase: Client):
             df_m = df_m.sort_values(["strategy_count", "ticker_symbol"], ascending=[False, True])
             df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "strategy_count", "strategies", "entry_price", "next_earnings_date"]]
             df_disp.columns = ["コード", "銘柄名", "業種", "重複数", "該当戦略", "終値 (円)", "次回決算日"]
-            _show_result_table(df_disp, f"confluence_{sig_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (基準日: {sig_date})")
+            _show_result_table(supabase, df_disp, f"confluence_{sig_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (基準日: {sig_date})", "confluence")
 
         elif analysis_mode == "💎 4K企業 (高成長×高収益)":
             st.subheader("💎 4K企業（高成長×高収益・中小型）")
@@ -322,7 +355,7 @@ def render_screener_tab(supabase: Client):
                         "次回決算日": df_m["next_earnings_date"].fillna("-"),
                     }
                 )
-                _show_result_table(df_disp, "4k_growth_stocks.csv", f"該当銘柄: **{len(df_disp)}銘柄** (全登録 {len(df_f):,} 社中)")
+                _show_result_table(supabase, df_disp, "4k_growth_stocks.csv", f"該当銘柄: **{len(df_disp)}銘柄** (全登録 {len(df_f):,} 社中)", "4k_growth")
 
         elif analysis_mode == "🛡️ 割安高配当 (バリュー)":
             st.subheader("🛡️ 割安高配当（バリューインカム）")
@@ -378,7 +411,7 @@ def render_screener_tab(supabase: Client):
                         "次回決算日": df_m["next_earnings_date"].fillna("-"),
                     }
                 )
-                _show_result_table(df_disp, "value_high_dividend.csv", f"該当銘柄: **{len(df_disp)}銘柄** (全登録 {len(df_f):,} 社中)")
+                _show_result_table(supabase, df_disp, "value_high_dividend.csv", f"該当銘柄: **{len(df_disp)}銘柄** (全登録 {len(df_f):,} 社中)", "value_div")
 
         elif analysis_mode == "🎁 株主優待スクリーナー":
             st.subheader("🎁 株主優待スクリーナー")
@@ -411,7 +444,14 @@ def render_screener_tab(supabase: Client):
                     df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings)
                     df_disp = df_m[["ticker_symbol", "company_name", "min_shares", "close_price", "benefit_summary"]]
                     df_disp.columns = ["コード", "銘柄名", "最低株数", "終値 (円)", "優待内容"]
-                    _show_result_table(df_disp, f"benefits_{target_month}m.csv", f"{target_month}月権利確定の優待銘柄: **{len(df_disp)}銘柄**")
+                    st.session_state["cached_benefits"] = {
+                        "month": target_month,
+                        "df": df_disp,
+                        "msg": f"{target_month}月権利確定の優待銘柄: **{len(df_disp)}銘柄**",
+                    }
+            cached_ben = st.session_state.get("cached_benefits")
+            if cached_ben and cached_ben.get("month") == target_month:
+                _show_result_table(supabase, cached_ben["df"], f"benefits_{target_month}m.csv", cached_ben["msg"], f"benefits_{target_month}")
 
         elif analysis_mode == "📈 踏み上げ期待 (好取組)":
             st.subheader("📈 踏み上げ（ショートスクイズ）狙い")
@@ -458,7 +498,7 @@ def render_screener_tab(supabase: Client):
                 df_m = df_m.sort_values("margin_ratio", ascending=True)
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "margin_ratio", "margin_sell_volume", "margin_buy_volume", "close_price"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "信用倍率", "売残", "買残", "終値 (円)"]
-                _show_result_table(df_disp, f"short_squeeze_{latest_report_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (信用基準日: {latest_report_date})")
+                _show_result_table(supabase, df_disp, f"short_squeeze_{latest_report_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (信用基準日: {latest_report_date})", "short_squeeze")
 
         elif analysis_mode == "📉 しこり玉解消 (買い残減少)":
             st.subheader("📉 しこり玉解消（アク抜け）狙い")
@@ -500,7 +540,7 @@ def render_screener_tab(supabase: Client):
                 df_m = df_m.sort_values("margin_buy_volume_change", ascending=True)
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "margin_buy_volume", "margin_buy_volume_change", "margin_ratio", "close_price"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "買残", "前週比 (株)", "信用倍率", "終値 (円)"]
-                _show_result_table(df_disp, f"margin_clear_{latest_report_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (信用基準日: {latest_report_date})")
+                _show_result_table(supabase, df_disp, f"margin_clear_{latest_report_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (信用基準日: {latest_report_date})", "margin_clear")
 
         elif analysis_mode in ("📊 出来高急増 (ブレイクアウト)", "💤 閑散からの底打ち (初動)"):
             is_surge = analysis_mode == "📊 出来高急増 (ブレイクアウト)"
@@ -543,7 +583,7 @@ def render_screener_tab(supabase: Client):
                 else:
                     df_disp = df_d[["ticker_symbol", "company_name", "sector_33", "close_price", "price_change", "prev_volume", "volume"]]
                     df_disp.columns = ["コード", "銘柄名", "業種", "終値 (円)", "前日比", "前日出来高", "本日出来高"]
-                _show_result_table(df_disp, f"volume_screen_{l_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (対象日: {l_date} vs {p_date})")
+                _show_result_table(supabase, df_disp, f"volume_screen_{l_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (対象日: {l_date} vs {p_date})", "volume_surge" if is_surge else "volume_wake")
 
         elif analysis_mode == "📅 1週間以内に決算発表":
             st.subheader("📅 1週間以内に決算発表")
@@ -578,7 +618,7 @@ def render_screener_tab(supabase: Client):
                 df_m = pd.merge(df_comps, df_prices, on="ticker_symbol", how="left")
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "next_earnings_date", "close_price", "price_change"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "次回決算日", "終値 (円)", "前日比 (円)"]
-                _show_result_table(df_disp, "upcoming_earnings_7d.csv", f"該当銘柄: **{len(df_disp)}銘柄**")
+                _show_result_table(supabase, df_disp, "upcoming_earnings_7d.csv", f"該当銘柄: **{len(df_disp)}銘柄**", "earnings_7d")
 
         elif analysis_mode == "💰 5万円以下で買える":
             st.subheader("💰 5万円以下で買える少額投資")
@@ -613,4 +653,4 @@ def render_screener_tab(supabase: Client):
                 df_m = _apply_earnings_exclusion(supabase, df_m, exclude_earnings)
                 df_disp = df_m[["ticker_symbol", "company_name", "sector_33", "close_price", "price_change", "volume", "dividend_yield"]]
                 df_disp.columns = ["コード", "銘柄名", "業種", "終値 (円)", "前日比", "出来高", "配当利回り(%)"]
-                _show_result_table(df_disp, f"under_50k_{l_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (※出来高5万株以上 / {l_date})")
+                _show_result_table(supabase, df_disp, f"under_50k_{l_date}.csv", f"該当銘柄: **{len(df_disp)}銘柄** (※出来高5万株以上 / {l_date})", "under_50k")

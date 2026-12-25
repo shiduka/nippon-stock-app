@@ -65,7 +65,7 @@ def _build_pro_chart(df_prices: pd.DataFrame):
     fig.update_layout(
         xaxis_rangeslider_visible=False,
         margin=dict(l=0, r=0, t=20, b=0),
-        height=520,
+        height=500,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
     )
     fig.update_yaxes(title_text="株価 (円)", row=1, col=1)
@@ -79,6 +79,257 @@ def _fmt_num(val, suffix: str = "", digits: int = 2, plus: bool = False) -> str:
         return "-"
     fmt = f"+,.{digits}f" if plus else f",.{digits}f"
     return f"{float(val):{fmt}}{suffix}"
+
+
+def _render_score_card(col, title: str, res: dict):
+    """3時間軸スコアの1カードを描画する"""
+    rank = res["rank"]
+    score_v = res["score"]
+    color = {"S": "#00c853", "A": "#4cc9f0", "B": "#ffa421", "C": "#ff7f50", "除外": "#ff4b4b"}.get(rank, "#888")
+    score_txt = "0点 (除外)" if res["disqualified"] else (f"{score_v:.1f}点 ({rank})" if score_v is not None else "算出不可")
+    with col:
+        st.markdown(
+            f"""
+            <div style="text-align:center; border:1px solid {color}; border-radius:10px; padding:8px 10px; margin-bottom:8px;">
+                <div style="font-size:0.8rem; opacity:0.85;">{title}</div>
+                <div style="font-size:1.35rem; font-weight:700; color:{color};">{score_txt}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if res["ng_reasons"]:
+            for ng_msg in res["ng_reasons"]:
+                st.caption(f"⛔ {ng_msg}")
+        elif res["breakdown"]:
+            b_txt = " / ".join(f"{k}: {v}" for k, v in res["breakdown"].items())
+            st.caption(b_txt)
+
+
+def render_stock_quick_preview(supabase: Client, ticker: str, key_prefix: str = "preview", company_obj: dict = None):
+    """指定銘柄のスコア・地雷・主要指標・チャート・優待・アノマリーを共通描画する"""
+    ticker = str(ticker).strip()
+    if not ticker:
+        return
+
+    if company_obj is None:
+        comp_res = supabase.table("companies").select("*").eq("ticker_symbol", ticker).execute()
+        if not comp_res.data:
+            st.warning(f"銘柄コード {ticker} が見つかりませんでした。")
+            return
+        company = comp_res.data[0]
+    else:
+        company = company_obj
+
+    fav_res = supabase.table("favorites").select("ticker_symbol").execute()
+    fav_tickers = [f["ticker_symbol"] for f in fav_res.data] if fav_res.data else []
+
+    prices_res = (
+        supabase.table("daily_stock_prices")
+        .select("*")
+        .eq("ticker_symbol", ticker)
+        .order("trade_date", desc=True)
+        .limit(200)
+        .execute()
+    )
+    price_data = prices_res.data or []
+    latest_price = price_data[0] if price_data else None
+
+    margin_res = (
+        supabase.table("margin_balances")
+        .select("*")
+        .eq("ticker_symbol", ticker)
+        .order("report_date", desc=True)
+        .limit(1)
+        .execute()
+    )
+    margin_data = margin_res.data[0] if margin_res.data else None
+
+    fundamental = None
+    try:
+        fund_res = supabase.table("company_fundamentals").select("*").eq("ticker_symbol", ticker).execute()
+        fundamental = fund_res.data[0] if fund_res.data else None
+    except Exception:
+        fundamental = None
+
+    benefit_res = (
+        supabase.table("shareholder_benefits")
+        .select("*")
+        .eq("ticker_symbol", ticker)
+        .eq("is_active", True)
+        .execute()
+    )
+    benefits_data = benefit_res.data or []
+    anom_res = supabase.table("anomaly_analysis_results").select("*").eq("ticker_symbol", ticker).execute()
+    benefit_anom = anom_res.data[0] if anom_res.data else None
+    e_anom_res = supabase.table("earnings_anomaly_results").select("*").eq("ticker_symbol", ticker).execute()
+    earnings_anom = e_anom_res.data[0] if e_anom_res.data else None
+
+    # 市場指数からVIXと日経5日騰落率を取得
+    index_info = {}
+    try:
+        idx_latest = get_latest_market_indices(supabase)
+        for row in idx_latest:
+            if row.get("symbol") == "^VIX":
+                index_info["vix"] = row.get("close_price")
+        n_res = (
+            supabase.table("market_indices")
+            .select("trade_date, close_price")
+            .eq("symbol", "^N225")
+            .order("trade_date", desc=True)
+            .limit(6)
+            .execute()
+        )
+        if n_res.data and len(n_res.data) >= 6:
+            c_now = float(n_res.data[0]["close_price"])
+            c_prev = float(n_res.data[5]["close_price"])
+            if c_prev > 0:
+                index_info["n225_ret_5d"] = (c_now / c_prev - 1.0) * 100.0
+    except Exception:
+        pass
+
+    df_prices_raw = pd.DataFrame(price_data) if price_data else pd.DataFrame()
+    s_short = score_short(company, df_prices_raw, margin_data, index_info, earnings_anom, benefit_anom, benefits_data)
+    s_mid = score_mid(company, df_prices_raw, fundamental, margin_data)
+    s_long = score_long(company, df_prices_raw, fundamental, benefits_data)
+    red_flags = evaluate_red_flags(company, fundamental, latest_price, margin_data)
+
+    # ヘッダー＆お気に入りトグル
+    h_left, h_right = st.columns([5.4, 1.6])
+    with h_left:
+        st.markdown(f"### {company['company_name']} ({ticker})")
+        st.caption(f"{company.get('market', '不明')} | {company.get('sector_33', '不明')}")
+    with h_right:
+        st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
+        is_fav = ticker in fav_tickers
+        if is_fav:
+            if st.button("★ お気に入り解除", key=f"{key_prefix}_unfav_{ticker}", use_container_width=True):
+                supabase.table("favorites").delete().eq("ticker_symbol", ticker).execute()
+                st.cache_data.clear()
+                st.rerun()
+        else:
+            if st.button("☆ お気に入り追加", key=f"{key_prefix}_addfav_{ticker}", use_container_width=True):
+                supabase.table("favorites").insert({"ticker_symbol": ticker}).execute()
+                st.cache_data.clear()
+                st.rerun()
+
+    # 3時間軸スコアカード
+    sc1, sc2, sc3 = st.columns(3)
+    _render_score_card(sc1, "⚡ 短期（数日〜数週間）", s_short)
+    _render_score_card(sc2, "📈 中期（数ヶ月〜1年）", s_mid)
+    _render_score_card(sc3, "🛡️ 長期（1年以上）", s_long)
+
+    with st.expander("✅ エントリー前の目視確認チェックリスト（自動判定外）", expanded=False):
+        chk1, chk2, chk3 = st.columns(3)
+        with chk1:
+            st.markdown("**⚡ 短期**")
+            for item in s_short["checklist"]:
+                st.checkbox(item, key=f"{key_prefix}_chk_s_{ticker}_{item[:8]}")
+        with chk2:
+            st.markdown("**📈 中期**")
+            for item in s_mid["checklist"]:
+                st.checkbox(item, key=f"{key_prefix}_chk_m_{ticker}_{item[:8]}")
+        with chk3:
+            st.markdown("**🛡️ 長期**")
+            for item in s_long["checklist"]:
+                st.checkbox(item, key=f"{key_prefix}_chk_l_{ticker}_{item[:8]}")
+
+    if red_flags:
+        st.warning("⚠️ **警戒・地雷フラグ:**\n" + "\n".join(f"- {rf}" for rf in red_flags))
+
+    # 主要KPI
+    col1, col2, col3, col4 = st.columns(4)
+    if latest_price:
+        prev_close = latest_price["close_price"] - latest_price["price_change"]
+        pct_change = (latest_price["price_change"] / prev_close * 100) if prev_close else 0
+        col1.metric(
+            label=f"終値 ({latest_price['trade_date']})",
+            value=f"{latest_price['close_price']:,.1f} 円",
+            delta=f"{latest_price['price_change']:+,.1f} ({pct_change:+.2f}%)",
+        )
+    else:
+        col1.metric(label="終値", value="データなし")
+
+    div_yield = None
+    if fundamental and fundamental.get("dividend_yield") is not None:
+        div_yield = fundamental["dividend_yield"]
+    elif company.get("dividend_yield") is not None:
+        div_yield = company["dividend_yield"]
+    col2.metric(
+        label="配当利回り",
+        value=f"{div_yield:.2f} %" if div_yield and div_yield > 0 else "無配 / 未取得",
+    )
+
+    if margin_data:
+        ratio_str = f"{margin_data['margin_ratio']} 倍" if margin_data.get("margin_ratio") is not None else "--- 倍"
+        col3.metric(label=f"信用倍率 ({margin_data['report_date']})", value=ratio_str)
+    else:
+        col3.metric(label="信用倍率", value="データなし")
+
+    earnings_date = company.get("next_earnings_date")
+    col4.metric(label="次回決算", value=earnings_date if earnings_date else "未定")
+
+    # 財務・バリュエーション指標カード
+    if fundamental:
+        st.markdown("#### 💼 財務・バリュエーション指標")
+        f1, f2, f3, f4, f5, f6 = st.columns(6)
+        f1.metric("時価総額", format_market_cap(fundamental.get("market_cap")))
+        f2.metric("PER (実績)", _fmt_num(fundamental.get("trailing_pe"), " 倍"))
+        f3.metric("PBR", _fmt_num(fundamental.get("pbr"), " 倍"))
+        f4.metric("ROE", _fmt_num(fundamental.get("roe"), " %", digits=1))
+        f5.metric("営業利益率", _fmt_num(fundamental.get("operating_margin"), " %", digits=1))
+        f6.metric("売上成長率", _fmt_num(fundamental.get("revenue_growth"), " %", digits=1, plus=True))
+
+        w_high = fundamental.get("week52_high")
+        w_low = fundamental.get("week52_low")
+        if latest_price and w_high and w_low and w_high > w_low:
+            pos = max(0.0, min(1.0, (latest_price["close_price"] - w_low) / (w_high - w_low)))
+            st.caption(f"52週レンジ位置: 安値 {w_low:,.1f}円 〜 高値 {w_high:,.1f}円（現在位置 {pos*100:.0f}%）")
+            st.progress(pos)
+
+    # 2段チャート
+    st.markdown("---")
+    st.markdown("#### 📊 株価チャート（ローソク足＋移動平均線＋出来高）")
+    if price_data:
+        fig = _build_pro_chart(pd.DataFrame(price_data))
+        st.plotly_chart(fig, use_container_width=True, key=f"{key_prefix}_chart_{ticker}")
+    else:
+        st.warning("この銘柄の株価データはまだ取得されていません。")
+
+    if benefits_data:
+        st.markdown("---")
+        st.markdown("#### 🎁 株主優待情報")
+        for ben in benefits_data:
+            st.info(f"【{ben['record_month']}月権利】 {ben.get('min_shares', '-')}株以上: {ben.get('benefit_summary', '')}")
+
+    if benefit_anom or earnings_anom:
+        st.markdown("---")
+        ac1, ac2 = st.columns(2)
+        with ac1:
+            if benefit_anom:
+                st.markdown("#### 🎯 優待権利月アノマリー（過去10年）")
+                if benefit_anom.get("best_buy_offset"):
+                    st.info(f"最適仕込み時期: 権利確定月の **{benefit_anom['best_buy_offset']}ヶ月前** 月末")
+                rows = []
+                for i in range(1, 7):
+                    w, a = benefit_anom.get(f"win_rate_{i}m"), benefit_anom.get(f"avg_return_{i}m")
+                    if w is not None and a is not None:
+                        rows.append({"買い時期": f"{i}ヶ月前", "勝率": f"{w*100:.1f}%", "平均リターン": f"{a*100:+.2f}%"})
+                if rows:
+                    st.table(pd.DataFrame(rows))
+                    st.caption(f"※分析対象年数: {benefit_anom.get('analyzed_years', 'N/A')}年分")
+        with ac2:
+            if earnings_anom:
+                st.markdown("#### 📅 決算発表アノマリー（期待買い）")
+                if earnings_anom.get("best_buy_offset"):
+                    st.info(f"最適仕込み時期: 発表月の **{earnings_anom['best_buy_offset']}ヶ月前** 月末（前月末売り）")
+                rows = []
+                for k in range(1, 4):
+                    w, a = earnings_anom.get(f"win_rate_{k}m"), earnings_anom.get(f"avg_return_{k}m")
+                    if w is not None and a is not None:
+                        rows.append({"買い時期": f"{k}ヶ月前", "勝率": f"{w*100:.1f}%", "平均リターン": f"{a*100:+.2f}%"})
+                if rows:
+                    st.table(pd.DataFrame(rows))
+                    st.caption(f"※分析対象年数: {earnings_anom.get('analyzed_years', 'N/A')}年分")
 
 
 def render_detail_tab(supabase: Client):
@@ -109,7 +360,6 @@ def render_detail_tab(supabase: Client):
         direct_ticker = None
         st.session_state["selected_ticker_direct"] = None
 
-    # お気に入りクイックボタンバー
     fav_res = supabase.table("favorites").select("ticker_symbol").execute()
     fav_tickers = [f["ticker_symbol"] for f in fav_res.data] if fav_res.data else []
     if fav_tickers:
@@ -142,245 +392,7 @@ def render_detail_tab(supabase: Client):
             return
 
         company = data[0]
-        ticker = company["ticker_symbol"]
-
-        # 各種データ取得
-        prices_res = (
-            supabase.table("daily_stock_prices")
-            .select("*")
-            .eq("ticker_symbol", ticker)
-            .order("trade_date", desc=True)
-            .limit(200)
-            .execute()
-        )
-        price_data = prices_res.data or []
-        latest_price = price_data[0] if price_data else None
-
-        margin_res = (
-            supabase.table("margin_balances")
-            .select("*")
-            .eq("ticker_symbol", ticker)
-            .order("report_date", desc=True)
-            .limit(1)
-            .execute()
-        )
-        margin_data = margin_res.data[0] if margin_res.data else None
-
-        fundamental = None
-        try:
-            fund_res = supabase.table("company_fundamentals").select("*").eq("ticker_symbol", ticker).execute()
-            fundamental = fund_res.data[0] if fund_res.data else None
-        except Exception:
-            fundamental = None
-
-        # アノマリー・優待・地合い情報の取得（3時間軸スコアリング用）
-        benefit_res = (
-            supabase.table("shareholder_benefits")
-            .select("*")
-            .eq("ticker_symbol", ticker)
-            .eq("is_active", True)
-            .execute()
-        )
-        benefits_data = benefit_res.data or []
-        anom_res = supabase.table("anomaly_analysis_results").select("*").eq("ticker_symbol", ticker).execute()
-        benefit_anom = anom_res.data[0] if anom_res.data else None
-        e_anom_res = supabase.table("earnings_anomaly_results").select("*").eq("ticker_symbol", ticker).execute()
-        earnings_anom = e_anom_res.data[0] if e_anom_res.data else None
-
-        # 市場指数からVIXと日経5日騰落率を取得
-        index_info = {}
-        try:
-            idx_latest = get_latest_market_indices(supabase)
-            for row in idx_latest:
-                if row.get("symbol") == "^VIX":
-                    index_info["vix"] = row.get("close_price")
-            n_res = (
-                supabase.table("market_indices")
-                .select("trade_date, close_price")
-                .eq("symbol", "^N225")
-                .order("trade_date", desc=True)
-                .limit(6)
-                .execute()
-            )
-            if n_res.data and len(n_res.data) >= 6:
-                c_now = float(n_res.data[0]["close_price"])
-                c_prev = float(n_res.data[5]["close_price"])
-                if c_prev > 0:
-                    index_info["n225_ret_5d"] = (c_now / c_prev - 1.0) * 100.0
-        except Exception:
-            pass
-
-        df_prices_raw = pd.DataFrame(price_data) if price_data else pd.DataFrame()
-        s_short = score_short(company, df_prices_raw, margin_data, index_info, earnings_anom, benefit_anom, benefits_data)
-        s_mid = score_mid(company, df_prices_raw, fundamental, margin_data)
-        s_long = score_long(company, df_prices_raw, fundamental, benefits_data)
-        red_flags = evaluate_red_flags(company, fundamental, latest_price, margin_data)
-
-        # ヘッダー＆お気に入りトグル
-        h_left, h_right = st.columns([5.6, 1.4])
-        with h_left:
-            st.markdown(f"## {company['company_name']} ({ticker})")
-            st.caption(f"{company.get('market', '不明')} | {company.get('sector_33', '不明')}")
-        with h_right:
-            st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
-            is_fav = ticker in fav_tickers
-            if is_fav:
-                if st.button("★ お気に入り解除", key=f"unfav_{ticker}", use_container_width=True):
-                    supabase.table("favorites").delete().eq("ticker_symbol", ticker).execute()
-                    st.cache_data.clear()
-                    st.rerun()
-            else:
-                if st.button("☆ お気に入り追加", key=f"addfav_{ticker}", use_container_width=True):
-                    supabase.table("favorites").insert({"ticker_symbol": ticker}).execute()
-                    st.cache_data.clear()
-                    st.rerun()
-
-        # 3時間軸 100点満点スコアカード
-        def _render_score_card(col, title: str, res: dict):
-            rank = res["rank"]
-            score_v = res["score"]
-            color = {"S": "#00c853", "A": "#4cc9f0", "B": "#ffa421", "C": "#ff7f50", "除外": "#ff4b4b"}.get(rank, "#888")
-            score_txt = "0点 (除外)" if res["disqualified"] else (f"{score_v:.1f}点 ({rank})" if score_v is not None else "算出不可")
-            with col:
-                st.markdown(
-                    f"""
-                    <div style="text-align:center; border:1px solid {color}; border-radius:10px; padding:8px 10px; margin-bottom:8px;">
-                        <div style="font-size:0.8rem; opacity:0.85;">{title}</div>
-                        <div style="font-size:1.4rem; font-weight:700; color:{color};">{score_txt}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                if res["ng_reasons"]:
-                    for ng_msg in res["ng_reasons"]:
-                        st.caption(f"⛔ {ng_msg}")
-                elif res["breakdown"]:
-                    b_txt = " / ".join(f"{k}: {v}" for k, v in res["breakdown"].items())
-                    st.caption(b_txt)
-
-        sc1, sc2, sc3 = st.columns(3)
-        _render_score_card(sc1, "⚡ 短期（数日〜数週間）", s_short)
-        _render_score_card(sc2, "📈 中期（数ヶ月〜1年）", s_mid)
-        _render_score_card(sc3, "🛡️ 長期（1年以上）", s_long)
-
-        with st.expander("✅ エントリー前の目視確認チェックリスト（自動判定外）", expanded=False):
-            chk1, chk2, chk3 = st.columns(3)
-            with chk1:
-                st.markdown("**⚡ 短期**")
-                for item in s_short["checklist"]:
-                    st.checkbox(item, key=f"chk_s_{ticker}_{item[:8]}")
-            with chk2:
-                st.markdown("**📈 中期**")
-                for item in s_mid["checklist"]:
-                    st.checkbox(item, key=f"chk_m_{ticker}_{item[:8]}")
-            with chk3:
-                st.markdown("**🛡️ 長期**")
-                for item in s_long["checklist"]:
-                    st.checkbox(item, key=f"chk_l_{ticker}_{item[:8]}")
-
-        # 地雷警告表示
-        if red_flags:
-            st.warning("⚠️ **警戒・地雷フラグ:**\n" + "\n".join(f"- {rf}" for rf in red_flags))
-
-        # 主要KPI行
-        col1, col2, col3, col4 = st.columns(4)
-        if latest_price:
-            prev_close = latest_price["close_price"] - latest_price["price_change"]
-            pct_change = (latest_price["price_change"] / prev_close * 100) if prev_close else 0
-            col1.metric(
-                label=f"終値 ({latest_price['trade_date']})",
-                value=f"{latest_price['close_price']:,.1f} 円",
-                delta=f"{latest_price['price_change']:+,.1f} ({pct_change:+.2f}%)",
-            )
-        else:
-            col1.metric(label="終値", value="データなし")
-
-        div_yield = None
-        if fundamental and fundamental.get("dividend_yield") is not None:
-            div_yield = fundamental["dividend_yield"]
-        elif company.get("dividend_yield") is not None:
-            div_yield = company["dividend_yield"]
-        col2.metric(
-            label="配当利回り",
-            value=f"{div_yield:.2f} %" if div_yield and div_yield > 0 else "無配 / 未取得",
-        )
-
-        if margin_data:
-            ratio_str = f"{margin_data['margin_ratio']} 倍" if margin_data.get("margin_ratio") is not None else "--- 倍"
-            col3.metric(label=f"信用倍率 ({margin_data['report_date']})", value=ratio_str)
-        else:
-            col3.metric(label="信用倍率", value="データなし")
-
-        earnings_date = company.get("next_earnings_date")
-        col4.metric(label="次回決算", value=earnings_date if earnings_date else "未定")
-
-        # 財務・バリュエーション指標カード
-        if fundamental:
-            st.markdown("#### 💼 財務・バリュエーション指標")
-            f1, f2, f3, f4, f5, f6 = st.columns(6)
-            f1.metric("時価総額", format_market_cap(fundamental.get("market_cap")))
-            f2.metric("PER (実績)", _fmt_num(fundamental.get("trailing_pe"), " 倍"))
-            f3.metric("PBR", _fmt_num(fundamental.get("pbr"), " 倍"))
-            f4.metric("ROE", _fmt_num(fundamental.get("roe"), " %", digits=1))
-            f5.metric("営業利益率", _fmt_num(fundamental.get("operating_margin"), " %", digits=1))
-            f6.metric("売上成長率", _fmt_num(fundamental.get("revenue_growth"), " %", digits=1, plus=True))
-
-            w_high = fundamental.get("week52_high")
-            w_low = fundamental.get("week52_low")
-            if latest_price and w_high and w_low and w_high > w_low:
-                pos = (latest_price["close_price"] - w_low) / (w_high - w_low)
-                pos_clamped = max(0.0, min(1.0, pos))
-                st.caption(f"52週レンジ位置: 安値 {w_low:,.1f}円 〜 高値 {w_high:,.1f}円（現在位置 {pos_clamped*100:.0f}%）")
-                st.progress(pos_clamped)
-
-        # プロ仕様2段チャート
-        st.markdown("---")
-        st.markdown("#### 📊 株価チャート（ローソク足＋移動平均線＋出来高）")
-        if price_data:
-            fig = _build_pro_chart(pd.DataFrame(price_data))
-            st.plotly_chart(fig, use_container_width=True)
-        else:
-            st.warning("この銘柄の株価データはまだ取得されていません。")
-
-        # 株主優待情報
-        if benefits_data:
-            st.markdown("---")
-            st.markdown("#### 🎁 株主優待情報")
-            for ben in benefits_data:
-                st.info(f"【{ben['record_month']}月権利】 {ben.get('min_shares', '-')}株以上: {ben.get('benefit_summary', '')}")
-
-        # アノマリー2種を2列で表示
-        if benefit_anom or earnings_anom:
-            st.markdown("---")
-            ac1, ac2 = st.columns(2)
-            with ac1:
-                if benefit_anom:
-                    anom = benefit_anom
-                    st.markdown("#### 🎯 優待権利月アノマリー（過去10年）")
-                    if anom.get("best_buy_offset"):
-                        st.info(f"最適仕込み時期: 権利確定月の **{anom['best_buy_offset']}ヶ月前** 月末")
-                    rows = []
-                    for i in range(1, 7):
-                        w, a = anom.get(f"win_rate_{i}m"), anom.get(f"avg_return_{i}m")
-                        if w is not None and a is not None:
-                            rows.append({"買い時期": f"{i}ヶ月前", "勝率": f"{w*100:.1f}%", "平均リターン": f"{a*100:+.2f}%"})
-                    if rows:
-                        st.table(pd.DataFrame(rows))
-                        st.caption(f"※分析対象年数: {anom.get('analyzed_years', 'N/A')}年分")
-            with ac2:
-                if earnings_anom:
-                    e_anom = earnings_anom
-                    st.markdown("#### 📅 決算発表アノマリー（期待買い）")
-                    if e_anom.get("best_buy_offset"):
-                        st.info(f"最適仕込み時期: 発表月の **{e_anom['best_buy_offset']}ヶ月前** 月末（前月末売り）")
-                    rows = []
-                    for k in range(1, 4):
-                        w, a = e_anom.get(f"win_rate_{k}m"), e_anom.get(f"avg_return_{k}m")
-                        if w is not None and a is not None:
-                            rows.append({"買い時期": f"{k}ヶ月前", "勝率": f"{w*100:.1f}%", "平均リターン": f"{a*100:+.2f}%"})
-                    if rows:
-                        st.table(pd.DataFrame(rows))
-                        st.caption(f"※分析対象年数: {e_anom.get('analyzed_years', 'N/A')}年分")
+        render_stock_quick_preview(supabase, company["ticker_symbol"], key_prefix="detail", company_obj=company)
 
         if len(data) > 1:
             st.markdown("---")
